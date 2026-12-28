@@ -93,6 +93,24 @@ fn abridged_header(size: usize) -> Result<([u8; 4], usize), TransportError> {
     }
 }
 
+/// Upper bound for opening a connection, including any proxy handshake.
+/// Without it a silently dropped SYN leaves the caller waiting for the
+/// operating system's own timeout, which can be minutes.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn within<T>(
+    limit: std::time::Duration,
+    attempt: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    match tokio::time::timeout(limit, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connection attempt timed out",
+        )),
+    }
+}
+
 /// Number of bytes a preframed buffer reserves in front of its payload.
 pub(crate) const PREFRAME_RESERVED: usize = 4;
 
@@ -294,9 +312,9 @@ impl TcpTransport {
         proxy: Option<&ProxyConfig>,
     ) -> Result<Self, TransportError> {
         let stream = if let Some(proxy) = proxy {
-            connect_proxy_stream(proxy, host, port).await?
+            within(CONNECT_TIMEOUT, connect_proxy_stream(proxy, host, port)).await?
         } else {
-            TcpStream::connect((host, port)).await?
+            within(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await?
         };
         stream.set_nodelay(true)?;
         let (reader, mut writer) = stream.into_split();
@@ -581,6 +599,25 @@ mod tests {
             assert!(!debug.contains("fixture-user"));
             assert!(!debug.contains("fixture-password"));
         }
+    }
+
+    #[tokio::test]
+    async fn connection_attempts_are_bounded_and_report_a_timeout() {
+        let limit = std::time::Duration::from_millis(20);
+        let stalled = within(limit, std::future::pending::<std::io::Result<()>>()).await;
+        assert_eq!(
+            stalled.expect_err("stalled attempt").kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(within(limit, async { Ok(7) }).await.expect("ready attempt"), 7);
+        let refused = within(limit, async {
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        })
+        .await;
+        assert_eq!(
+            refused.expect_err("refused attempt").kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
     }
 
     #[test]
