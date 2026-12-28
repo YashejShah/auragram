@@ -488,6 +488,21 @@ impl Session {
         content_related: bool,
         timeout: Duration,
     ) -> Result<Vec<u8>, SessionError> {
+        self.invoke_serialized_bytes(body, content_related, timeout)
+            .await
+            .map(|body| body.to_vec())
+    }
+
+    /// Like [`Self::invoke_serialized_arc`], but returns the response as a
+    /// view into the decrypted receive buffer instead of a fresh copy. Typed
+    /// invokes parse straight out of it, which matters for file chunks where
+    /// the response is up to a megabyte.
+    pub async fn invoke_serialized_bytes(
+        &self,
+        body: Arc<[u8]>,
+        content_related: bool,
+        timeout: Duration,
+    ) -> Result<bytes::Bytes, SessionError> {
         if self.inner.closed.load(Ordering::Relaxed) {
             return Err(SessionError::Closed);
         }
@@ -503,7 +518,7 @@ impl Session {
                 {
                     bad_msg_retries += 1;
                 }
-                Some(result) => return result.map(|body| body.to_vec()),
+                Some(result) => return result,
                 None => return Err(SessionError::ConnectionLost),
             }
         }

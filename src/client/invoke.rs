@@ -125,7 +125,7 @@ impl Client {
         content_related: bool,
         timeout: Duration,
         retry: RetryPolicy,
-    ) -> Result<Vec<u8>, ClientError> {
+    ) -> Result<bytes::Bytes, ClientError> {
         let limit = Duration::from_secs(self.flood_wait_threshold());
         let primary = self.primary.clone();
         Ok(with_flood_wait(limit, || {
@@ -133,7 +133,7 @@ impl Client {
             let primary = primary.clone();
             async move {
                 primary
-                    .invoke_serialized_arc_with_retry(body, content_related, timeout, retry)
+                    .invoke_bytes_with_retry(body, content_related, timeout, retry)
                     .await
             }
         })
@@ -175,7 +175,7 @@ impl Client {
     {
         let body: Arc<[u8]> = Arc::from(query.object_vec());
         let result = self.invoke_rpc_body(body, true, timeout, retry).await?;
-        let mut cursor = result.as_slice();
+        let mut cursor: &[u8] = result.as_ref();
         let parsed = R::read_body(&mut cursor).map_err(SessionError::from)?;
         // PyroBlack parity: every response is scanned for entities so peers
         // become resolvable without each method caching them by hand.
@@ -209,6 +209,7 @@ impl Client {
     ) -> Result<Vec<u8>, ClientError> {
         self.invoke_rpc_body(Arc::from(body), content_related, timeout, retry)
             .await
+            .map(|body| body.to_vec())
     }
 
     /// Invoke one query with Telegram's per-request no-updates wrapper. This

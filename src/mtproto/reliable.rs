@@ -206,12 +206,12 @@ impl ReliableSession {
     {
         let body: Arc<[u8]> = Arc::from(query.object_vec());
         let result = self
-            .invoke_serialized_arc_with_retry(body, true, timeout, retry)
+            .invoke_bytes_with_retry(body, true, timeout, retry)
             .await?;
         if let Some((code, message)) = parse_rpc_error(&result)? {
             return Err(SessionError::Rpc { code, message });
         }
-        let mut cursor = result.as_slice();
+        let mut cursor: &[u8] = result.as_ref();
         Ok(R::read_body(&mut cursor)?)
     }
 
@@ -253,6 +253,21 @@ impl ReliableSession {
         timeout: Duration,
         retry: RetryPolicy,
     ) -> Result<Vec<u8>, SessionError> {
+        self.invoke_bytes_with_retry(body, content_related, timeout, retry)
+            .await
+            .map(|body| body.to_vec())
+    }
+
+    /// Same retry behavior as [`Self::invoke_serialized_arc_with_retry`], with
+    /// the response returned as a view into the receive buffer rather than
+    /// copied out of it.
+    pub async fn invoke_bytes_with_retry(
+        &self,
+        body: Arc<[u8]>,
+        content_related: bool,
+        timeout: Duration,
+        retry: RetryPolicy,
+    ) -> Result<bytes::Bytes, SessionError> {
         let mut attempts = 0u8;
         let mut ambiguous = None;
         loop {
@@ -272,7 +287,7 @@ impl ReliableSession {
                 }
             };
             match session
-                .invoke_serialized_arc(body.clone(), content_related, timeout)
+                .invoke_serialized_bytes(body.clone(), content_related, timeout)
                 .await
             {
                 Ok(result) => return Ok(result),
