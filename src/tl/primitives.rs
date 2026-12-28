@@ -213,10 +213,17 @@ impl<T: TlWrite> TlWrite for Vec<T> {
     }
 }
 
+/// Capacity to reserve before reading a vector. The element count comes from
+/// the wire, so it is capped by the bytes that are actually left: a count
+/// larger than that cannot be satisfied and must not drive the allocation.
+fn vector_capacity(declared: usize, remaining_bytes: usize) -> usize {
+    declared.min(remaining_bytes)
+}
+
 impl<T: TlRead> TlRead for Vec<T> {
     fn read_body(cur: &mut &[u8]) -> TlResult<Self> {
         let len = read_vector_header(cur)?;
-        let mut out = Vec::with_capacity(len.min(1_000_000));
+        let mut out = Vec::with_capacity(vector_capacity(len, cur.len()));
         for _ in 0..len {
             out.push(T::read_body(cur)?);
         }
@@ -251,5 +258,38 @@ impl TlObject for RawObject {
 impl TlWrite for RawObject {
     fn write_body(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_capacity_never_exceeds_the_remaining_input() {
+        assert_eq!(vector_capacity(3, 24), 3);
+        assert_eq!(vector_capacity(i32::MAX as usize, 8), 8);
+        assert_eq!(vector_capacity(5, 0), 0);
+    }
+
+    #[test]
+    fn vector_round_trips_and_keeps_its_declared_length() {
+        let values = vec![1i64, -2, 3];
+        let bytes = values.write_vec();
+        let mut cur = bytes.as_slice();
+        assert_eq!(Vec::<i64>::read_body(&mut cur).expect("vector"), values);
+        assert!(cur.is_empty());
+    }
+
+    #[test]
+    fn vector_claiming_more_elements_than_the_input_holds_is_an_error() {
+        let mut bytes = Vec::new();
+        write_vector_header(i32::MAX as usize, &mut bytes);
+        bytes.extend_from_slice(&7i64.to_le_bytes());
+        let mut cur = bytes.as_slice();
+        assert!(matches!(
+            Vec::<i64>::read_body(&mut cur),
+            Err(TlError::UnexpectedEof { .. })
+        ));
     }
 }
