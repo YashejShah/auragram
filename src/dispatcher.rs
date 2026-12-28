@@ -45,6 +45,10 @@ type PendingEnvelopes = FuturesOrdered<PendingEnvelope>;
 
 const MAX_GAP_RECOVERY_RETRIES: u8 = 5;
 
+/// How long the live loop waits without receiving any update envelope before
+/// it asks Telegram for the difference on its own.
+const QUIET_RECOVERY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Default)]
 struct GapRecoveryBudget {
     retries: u8,
@@ -1227,8 +1231,21 @@ impl Dispatcher {
         let mut received = committed;
         let mut received_channels = HashMap::new();
         let mut pending = PendingEnvelopes::new();
+        let mut quiet_until = tokio::time::Instant::now() + QUIET_RECOVERY_INTERVAL;
         loop {
             tokio::select! {
+                // The server can stop pushing updates to a connection that is
+                // otherwise healthy, and nothing on the wire reports it. After
+                // a long silence, ask for the difference the same way startup
+                // does. Envelopes that arrive meanwhile are deduplicated by
+                // their counters against the state this returns.
+                _ = tokio::time::sleep_until(quiet_until), if pending.is_empty() => {
+                    tracing::debug!("no updates for a while; asking Telegram for missed ones");
+                    committed = self.recover(budget).await?;
+                    received = committed;
+                    received_channels.clear();
+                    quiet_until = tokio::time::Instant::now() + QUIET_RECOVERY_INTERVAL;
+                }
                 completed = pending.next(), if !pending.is_empty() => {
                     let before = committed;
                     // Collect what this envelope wants saved, then write the
@@ -1264,6 +1281,7 @@ impl Dispatcher {
                 body = receiver.recv(), if pending.len() < 256 => {
                     match body {
                         Ok(body) => {
+                            quiet_until = tokio::time::Instant::now() + QUIET_RECOVERY_INTERVAL;
                             let envelope = self.client.decode_update_envelope(&body)?;
                             let (updates, account_next) = plan_envelope(
                                 envelope,
