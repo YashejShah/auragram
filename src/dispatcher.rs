@@ -1230,15 +1230,27 @@ impl Dispatcher {
         loop {
             tokio::select! {
                 completed = pending.next(), if !pending.is_empty() => {
-                    let account_client = self.client.clone();
-                    let channel_client = self.client.clone();
                     let before = committed;
+                    // Collect what this envelope wants saved, then write the
+                    // account and channel cursors in one storage transaction
+                    // rather than one commit for each of them.
+                    let mut account_cursor = None;
+                    let mut channel_cursors = Vec::new();
                     let finished_channels = commit_envelope_completed(
                         completed,
                         &mut committed,
-                        |state| account_client.save_stored_update_state(state),
-                        |channel_id, pts| channel_client.advance_channel_update_pts(channel_id, pts),
+                        |state| {
+                            account_cursor = Some(state);
+                            Ok(())
+                        },
+                        |channel_id, pts| {
+                            channel_cursors.push((channel_id, pts));
+                            Ok(())
+                        },
                     )?;
+                    self.client
+                        .storage()
+                        .save_checkpoint(account_cursor, &channel_cursors)?;
                     budget.account_committed(before, committed);
                     if !finished_channels.is_empty() {
                         budget.checkpoint_progressed();

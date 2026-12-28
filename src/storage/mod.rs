@@ -303,6 +303,70 @@ fn write_redb_channel_pts<K: redb::Key + 'static>(
     Ok(())
 }
 
+/// Fold a newly completed account state into the stored one. Returns `None`
+/// when nothing needs writing: the stored cursor is already ahead, or the
+/// result would be identical.
+fn merge_account_state(
+    existing: Option<StoredUpdateState>,
+    state: StoredUpdateState,
+) -> Option<StoredUpdateState> {
+    if existing.is_some_and(|existing| existing.pts > state.pts) {
+        return None;
+    }
+    let merged = if let Some(existing) = existing {
+        StoredUpdateState {
+            pts: state.pts,
+            qts: existing.qts.max(state.qts),
+            date: state.date,
+            seq: state.seq,
+        }
+    } else {
+        state
+    };
+    (Some(merged) != existing).then_some(merged)
+}
+
+/// Write an account cursor and any number of channel cursors in a single
+/// transaction, so one envelope costs one commit and the two kinds of cursor
+/// can never be observed half-written.
+fn write_redb_checkpoint<S: redb::Key + 'static, C: redb::Key + 'static>(
+    db: &Database,
+    state_definition: TableDefinition<'_, S, UpdateStateValue>,
+    state_key: S::SelfType<'_>,
+    channel_definition: TableDefinition<'_, C, i32>,
+    channel_key: impl Fn(i64) -> C::SelfType<'static>,
+    account: Option<StoredUpdateState>,
+    channels: &[(i64, i32)],
+) -> Result<(), StorageError> {
+    let write = db.begin_write()?;
+    let mut changed = false;
+    if !channels.is_empty() {
+        let mut table = write.open_table(channel_definition)?;
+        for (channel_id, pts) in channels {
+            let key = channel_key(*channel_id);
+            if table.get(&key)?.is_some_and(|value| value.value() >= *pts) {
+                continue;
+            }
+            table.insert(key, *pts)?;
+            changed = true;
+        }
+    }
+    if let Some(account) = account {
+        let mut table = write.open_table(state_definition)?;
+        let existing = table
+            .get(&state_key)?
+            .map(|value| decode_update_state(value.value()));
+        if let Some(next) = merge_account_state(existing, account) {
+            table.insert(state_key, update_state_value(next))?;
+            changed = true;
+        }
+    }
+    if changed {
+        write.commit()?;
+    }
+    Ok(())
+}
+
 type PeerRecord = (PeerKind, i64, Option<i64>, Option<String>);
 
 fn write_redb_peers<P: redb::Key + 'static, N: redb::Key + 'static>(
@@ -449,22 +513,61 @@ impl Storage {
     }
 
     pub fn save_update_state(&self, state: StoredUpdateState) -> Result<(), StorageError> {
-        self.write_update_state(|existing| {
-            if existing.is_some_and(|existing| existing.pts > state.pts) {
-                return None;
+        self.write_update_state(|existing| merge_account_state(existing, state))
+    }
+
+    /// Persist the cursors of one completed update envelope together. The
+    /// merge rules are those of [`Self::save_update_state`] and the channel
+    /// cursor advance: neither kind of cursor ever moves backwards.
+    pub(crate) fn save_checkpoint(
+        &self,
+        account: Option<StoredUpdateState>,
+        channels: &[(i64, i32)],
+    ) -> Result<(), StorageError> {
+        if account.is_none() && channels.is_empty() {
+            return Ok(());
+        }
+        match &self.backend {
+            Backend::Redb(db) => write_redb_checkpoint(
+                db,
+                UPDATE_STATE,
+                (),
+                CHANNEL_UPDATE_PTS,
+                |channel_id| channel_id,
+                account,
+                channels,
+            ),
+            Backend::Shared { db, account: owner } => {
+                let key = owner.key();
+                write_redb_checkpoint(
+                    db,
+                    SHARED_UPDATE_STATE,
+                    key,
+                    SHARED_CHANNEL_UPDATE_PTS,
+                    |channel_id| (key, channel_id),
+                    account,
+                    channels,
+                )
             }
-            let merged = if let Some(existing) = existing {
-                StoredUpdateState {
-                    pts: state.pts,
-                    qts: existing.qts.max(state.qts),
-                    date: state.date,
-                    seq: state.seq,
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                for (channel_id, pts) in channels {
+                    if state
+                        .channel_update_pts
+                        .get(channel_id)
+                        .is_none_or(|current| *current < *pts)
+                    {
+                        state.channel_update_pts.insert(*channel_id, *pts);
+                    }
                 }
-            } else {
-                state
-            };
-            (Some(merged) != existing).then_some(merged)
-        })
+                if let Some(account) = account {
+                    if let Some(next) = merge_account_state(state.update_state, account) {
+                        state.update_state = Some(next);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn advance_update_pts(&self, pts: i32, date: i32) -> Result<(), StorageError> {
@@ -932,6 +1035,68 @@ mod tests {
         low.join().unwrap();
         high.join().unwrap();
         assert_eq!(storage.update_state().unwrap().unwrap().pts, 100);
+    }
+
+    fn checkpoint_state(pts: i32, qts: i32, date: i32, seq: i32) -> StoredUpdateState {
+        StoredUpdateState { pts, qts, date, seq }
+    }
+
+    fn assert_checkpoint_rules(storage: &Storage) {
+        storage
+            .save_checkpoint(Some(checkpoint_state(10, 7, 5, 3)), &[(7, 12), (8, 4)])
+            .unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(10, 7, 5, 3)));
+        assert_eq!(storage.channel_update_pts(7).unwrap(), Some(12));
+        assert_eq!(storage.channel_update_pts(8).unwrap(), Some(4));
+
+        // An older account cursor and an older channel cursor are both ignored,
+        // while the newer channel cursor in the same call still lands.
+        storage
+            .save_checkpoint(Some(checkpoint_state(9, 99, 9, 9)), &[(7, 11), (8, 6)])
+            .unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(10, 7, 5, 3)));
+        assert_eq!(storage.channel_update_pts(7).unwrap(), Some(12));
+        assert_eq!(storage.channel_update_pts(8).unwrap(), Some(6));
+
+        // Same merge as save_update_state: qts never drops.
+        storage
+            .save_checkpoint(Some(checkpoint_state(11, 4, 8, 6)), &[])
+            .unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
+
+        // Channel-only and empty checkpoints leave the account cursor alone.
+        storage.save_checkpoint(None, &[(9, 1)]).unwrap();
+        storage.save_checkpoint(None, &[]).unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
+        assert_eq!(storage.channel_update_pts(9).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn checkpoint_writes_account_and_channel_cursors_together_and_reopens() {
+        let dir = TestDir::new();
+        {
+            let storage = Storage::open(dir.db_path()).unwrap();
+            assert_checkpoint_rules(&storage);
+        }
+        let storage = Storage::open(dir.db_path()).unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
+        assert_eq!(storage.channel_update_pts(7).unwrap(), Some(12));
+        assert_eq!(storage.channel_update_pts(8).unwrap(), Some(6));
+        assert_eq!(storage.channel_update_pts(9).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn checkpoint_follows_the_same_rules_in_memory_and_shared_storage() {
+        assert_checkpoint_rules(&Storage::in_memory().unwrap());
+
+        let dir = TestDir::new();
+        let shared = SharedStorage::open(dir.db_path()).unwrap();
+        let first = shared.account(shared_account(42, false, true));
+        let second = shared.account(shared_account(43, false, true));
+        assert_checkpoint_rules(&first);
+        // Another account in the same file sees none of it.
+        assert_eq!(second.update_state().unwrap(), None);
+        assert_eq!(second.channel_update_pts(7).unwrap(), None);
     }
 
     #[test]
