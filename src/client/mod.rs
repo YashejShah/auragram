@@ -37,6 +37,7 @@ use tokio::sync::Mutex;
 
 mod invoke;
 mod login;
+mod usernames;
 pub use login::{PhoneLogin, QrLogin, QrLoginPoll, QrLoginStart};
 
 #[derive(Debug, Error)]
@@ -183,6 +184,7 @@ pub struct Client {
     flood_wait_until: DashMap<String, i64>,
     rpc_flood_wait_seconds: AtomicU64,
     phone_lookup_until: Mutex<Option<tokio::time::Instant>>,
+    usernames: usernames::UsernameCache,
     storage: Arc<Storage>,
 }
 
@@ -317,6 +319,7 @@ impl Client {
             flood_wait_until: DashMap::new(),
             rpc_flood_wait_seconds: AtomicU64::new(10),
             phone_lookup_until: Mutex::new(None),
+            usernames: usernames::UsernameCache::default(),
             storage,
         }
     }
@@ -743,6 +746,32 @@ impl Client {
         if let Err(error) = Self::persist_users(&self.storage, users) {
             tracing::warn!(%error, "could not persist users");
         }
+        let now = std::time::Instant::now();
+        for user in users {
+            // A partial user does not reliably carry its username.
+            if let types::User::User(value) = user {
+                if !value.min {
+                    self.usernames
+                        .observe(PeerKind::User, value.id, value.username.as_deref(), now);
+                }
+            }
+        }
+    }
+
+    /// Answer a username from peers seen in the last few minutes, if the
+    /// peer's access hash is also known. Returns `None` when the name has to
+    /// be resolved through Telegram.
+    pub(crate) fn recent_username_peer(&self, username: &str) -> Option<types::InputPeer> {
+        let (kind, id) = self
+            .usernames
+            .lookup(username, std::time::Instant::now())?;
+        self.input_peer_of_kind(kind, id)
+    }
+
+    /// Stop trusting a remembered username, for example after Telegram
+    /// reports that it is not occupied.
+    pub(crate) fn forget_username(&self, username: &str) {
+        self.usernames.forget(username);
     }
 
     /// Best-effort display name for a persisted user.
@@ -759,6 +788,19 @@ impl Client {
     pub fn cache_chats(&self, chats: &[types::Chat]) {
         if let Err(error) = Self::persist_chats(&self.storage, chats) {
             tracing::warn!(%error, "could not persist chats");
+        }
+        let now = std::time::Instant::now();
+        for chat in chats {
+            if let types::Chat::Channel(value) = chat {
+                if !value.min {
+                    self.usernames.observe(
+                        PeerKind::Channel,
+                        value.id,
+                        value.username.as_deref(),
+                        now,
+                    );
+                }
+            }
         }
     }
 

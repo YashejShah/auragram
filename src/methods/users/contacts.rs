@@ -24,17 +24,38 @@ use crate::tl::generated::{functions, types};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Resolve a public username to an input peer.
+///
+/// A name that was seen on a user or channel in the last few minutes is
+/// answered from memory instead of calling `contacts.resolveUsername`, which
+/// Telegram rate-limits heavily. Because usernames can change hands, that
+/// memory is short-lived and is replaced whenever the server shows a
+/// different owner.
 pub async fn resolve_username(
     client: Arc<Client>,
     username: &str,
 ) -> Result<Option<types::InputPeer>, ClientError> {
     let username = username.trim_start_matches('@');
+    if let Some(peer) = client.recent_username_peer(username) {
+        return Ok(Some(peer));
+    }
     let query = functions::ContactsResolveUsername {
         username: username.to_string(),
         referer: None,
     };
     let resolved: types::ContactsResolvedPeer =
-        client.invoke(&query, Duration::from_secs(20)).await?;
+        match client.invoke(&query, Duration::from_secs(20)).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if matches!(
+                    error.rpc_error(),
+                    Some((400, "USERNAME_NOT_OCCUPIED" | "USERNAME_INVALID"))
+                ) {
+                    client.forget_username(username);
+                }
+                return Err(error);
+            }
+        };
     let types::ContactsResolvedPeer::ContactsResolvedPeer(value) = resolved;
     client.cache_users(&value.users);
     client.cache_chats(&value.chats);
