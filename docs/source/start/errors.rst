@@ -24,4 +24,4 @@ Errors and retries
 
 ``ClientError::rpc_error`` returns Telegram's numeric RPC code and message when available. Treat network failures and server rejections separately rather than matching the display string.
 
-Respect flood waits. Do not immediately retry rate-limited operations or blindly replay non-idempotent sends after an ambiguous timeout. Log errors without including session strings, tokens, or private message content.
+Respect flood waits. Do not immediately retry rate-limited operations. ``SessionError::OutcomeUnknown`` means the server may already have applied the request; reconcile state before any caller-driven repeat. In particular, do not blindly replay non-idempotent sends after this terminal error. Log errors without including session strings, tokens, or private message content.

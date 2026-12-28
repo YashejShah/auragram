@@ -21,13 +21,25 @@
 //! Message sending, editing, history, forwarding, and interactions.
 
 mod edit;
+mod formatting;
 mod forward;
 mod history;
 mod interactions;
+mod links;
+mod peer_context;
+mod saved;
+mod search;
 mod send;
 
 pub use edit::*;
+pub use formatting::TextFormat;
+pub(super) use formatting::parse_and_resolve;
 pub use forward::*;
 pub use history::*;
 pub use interactions::*;
+pub use links::*;
+pub use peer_context::MessagePeerContext;
+pub use saved::*;
+pub use search::*;
+pub(crate) use send::text_reply_input;
 pub use send::*;

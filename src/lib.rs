@@ -41,13 +41,16 @@ pub mod transfers;
 pub use client::{
     Client, ClientError, ClientParams, PhoneLogin, QrLogin, QrLoginPoll, QrLoginStart,
 };
-pub use dispatcher::{Dispatcher, UpdateContext, UpdateFilter, WaitForError};
+pub use dispatcher::{
+    Dispatcher, HandlerPropagation, UpdateContext, UpdateFilter, UpdateListener, WaitForError,
+};
 pub use methods::messages::{ChatHistory, history};
 pub use methods::{
     account, bots, business, channels, contacts, ephemeral, folders, inline, messages,
     notifications, payments, phone, photos, premium, quick_replies, reactions, stats, stickers,
     stories, topics, wallet,
 };
+pub use mtproto::RetryPolicy;
 pub use model::{
     ChatInfo, ChatKind, MediaKind, MessageInfo, UserInfo, peer_numeric_id, signed_channel_id,
 };
@@ -68,15 +71,18 @@ pub mod raw {
 }
 pub use transfers::{
     DEFAULT_WORKERS, DOWNLOAD_CHUNK_SIZE, DocumentRefresh, DocumentThumbnail, DownloadSource,
-    DownloadedFile, PhotoDownload, SentDocument, TransferAdmission, TransferError, TransferOptions,
-    UPLOAD_PART_SIZE, UploadedFile, document_from_media, download_document_thumbnail,
-    download_file, download_file_with_refresh, download_photo, download_sent_document,
-    download_stream, download_stream_multi_range, download_stream_range, find_saved_document,
+    DownloadedFile, DownloadProgress, PhotoDownload, SentDocument, TransferAdmission, TransferError,
+    TransferOptions,
+    UPLOAD_PART_SIZE, UploadedFile, UploadProgress, document_from_media, download_document_thumbnail,
+    download_file, download_file_with_progress, download_file_with_refresh, download_photo,
+    download_sent_document, download_sent_document_with_progress, download_stream,
+    download_stream_multi_range, download_stream_range, find_saved_document,
     get_channel_document, photo_download_source, send_audio_to, send_document_to,
     send_existing_document, send_photo_to, send_uploaded_animation_to_with_caption,
     send_uploaded_audio_to, send_uploaded_audio_to_with_caption, send_uploaded_document,
     send_uploaded_document_to, send_uploaded_document_to_with_caption, send_uploaded_photo,
     send_uploaded_photo_with_caption, send_uploaded_sticker, send_uploaded_video_to,
     send_uploaded_video_to_with_caption, send_uploaded_voice_to,
-    send_uploaded_voice_to_with_caption, send_video_to, send_voice_to, upload_file,
+    send_uploaded_voice_to_with_caption, send_video_to, send_voice_to, upload_bytes,
+    upload_bytes_with_progress, upload_file, upload_file_with_progress,
 };

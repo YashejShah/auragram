@@ -27,6 +27,10 @@ use crate::tl::generated::types;
 pub enum UpdateFilter {
     All,
     NewMessage,
+    /// A new incoming message, excluding scheduled and outgoing messages.
+    IncomingMessage,
+    /// A message belonging to the signed Telegram chat ID.
+    MessageInChat(i64),
     EditedMessage,
     ChannelPost,
     MediaMessage,
@@ -73,6 +77,23 @@ impl UpdateFilter {
                     | types::Update::UpdateNewScheduledMessage(_)
                     | types::Update::UpdateBotNewBusinessMessage(_)
             ),
+            Self::IncomingMessage => {
+                Self::NewMessage.matches_update(update)
+                    && !matches!(update, types::Update::UpdateNewScheduledMessage(_))
+                    && update_message(update).is_some_and(|message| !message.out)
+            }
+            Self::MessageInChat(chat_id) => update_message(update).is_some_and(|message| {
+                let channel_boundary = crate::model::signed_channel_id(0);
+                match message.peer_id.as_ref() {
+                    types::Peer::PeerUser(peer) => *chat_id > 0 && peer.user_id == *chat_id,
+                    types::Peer::PeerChat(peer) => {
+                        (channel_boundary..0).contains(chat_id) && peer.chat_id == -*chat_id
+                    }
+                    types::Peer::PeerChannel(peer) => {
+                        *chat_id < channel_boundary && peer.channel_id == channel_boundary - *chat_id
+                    }
+                }
+            }),
             Self::EditedMessage => matches!(
                 update,
                 types::Update::UpdateEditMessage(_)

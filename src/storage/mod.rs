@@ -25,8 +25,8 @@ pub use shared::{SharedStorage, StorageAccount};
 use crate::session_string::StoredSession;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use shared::{
-    AccountKey, SHARED_PEER_COUNTS, SHARED_PEERS, SHARED_SESSION, SHARED_UPDATE_STATE,
-    SHARED_USER_NAMES,
+    AccountKey, SHARED_CHANNEL_UPDATE_PTS, SHARED_PEER_COUNTS, SHARED_PEERS, SHARED_SESSION,
+    SHARED_UPDATE_STATE, SHARED_USER_NAMES,
 };
 use std::{fs::OpenOptions, path::Path, sync::Arc};
 use thiserror::Error;
@@ -37,6 +37,7 @@ type StoredSessionValue = (u8, Option<u32>, bool, &'static [u8; 256], u64, bool)
 type UpdateStateValue = (i32, i32, i32, i32);
 const UPDATE_STATE: TableDefinition<(), UpdateStateValue> = TableDefinition::new("update_state_v1");
 const PEERS: TableDefinition<(u8, i64), i64> = TableDefinition::new("peers_v1");
+const CHANNEL_UPDATE_PTS: TableDefinition<i64, i32> = TableDefinition::new("channel_update_pts_v1");
 const USER_NAMES: TableDefinition<i64, &str> = TableDefinition::new("user_names_v1");
 
 #[derive(Debug, Error)]
@@ -81,8 +82,51 @@ pub struct StoredUpdateState {
 struct MemoryState {
     session: Option<StoredSession>,
     update_state: Option<StoredUpdateState>,
-    peers: std::collections::HashMap<(u8, i64), i64>,
-    user_names: std::collections::HashMap<i64, String>,
+    peers: std::collections::HashMap<(u8, i64), (i64, u64)>,
+    channel_update_pts: std::collections::HashMap<i64, i32>,
+    user_names: std::collections::HashMap<i64, (String, u64)>,
+    clock: u64,
+}
+
+/// In-memory peer/name caches are LRU-bounded: an account in busy groups
+/// otherwise accumulates an entry for every user it ever sees in an update
+/// frame, leaking ~2 MB/hour per fleet of ~100 accounts. 4096 entries per
+/// map is far above the hot set of any real account; evicted peers simply
+/// re-resolve through the bot-legal direct fetch on next use.
+const MEMORY_PEER_CAP: usize = 4096;
+const MEMORY_NAME_CAP: usize = 4096;
+
+impl MemoryState {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn evict_peers_if_needed(&mut self) {
+        if self.peers.len() <= MEMORY_PEER_CAP {
+            return;
+        }
+        let target = MEMORY_PEER_CAP * 3 / 4;
+        let mut by_age: Vec<((u8, i64), u64)> =
+            self.peers.iter().map(|(k, (_, stamp))| (*k, *stamp)).collect();
+        by_age.sort_unstable_by_key(|(_, stamp)| *stamp);
+        for (key, _) in by_age.into_iter().take(self.peers.len() - target) {
+            self.peers.remove(&key);
+        }
+    }
+
+    fn evict_names_if_needed(&mut self) {
+        if self.user_names.len() <= MEMORY_NAME_CAP {
+            return;
+        }
+        let target = MEMORY_NAME_CAP * 3 / 4;
+        let mut by_age: Vec<(i64, u64)> =
+            self.user_names.iter().map(|(k, (_, stamp))| (*k, *stamp)).collect();
+        by_age.sort_unstable_by_key(|(_, stamp)| *stamp);
+        for (key, _) in by_age.into_iter().take(self.user_names.len() - target) {
+            self.user_names.remove(&key);
+        }
+    }
 }
 
 enum Backend {
@@ -222,6 +266,38 @@ fn write_redb_update_state<K: redb::Key + 'static>(
             return Ok(());
         };
         table.insert(key, update_state_value(next))?;
+    }
+    write.commit()?;
+    Ok(())
+}
+
+fn read_redb_channel_pts<K: redb::Key + 'static>(
+    db: &Database,
+    definition: TableDefinition<'_, K, i32>,
+    key: K::SelfType<'_>,
+) -> Result<Option<i32>, StorageError> {
+    let read = db.begin_read()?;
+    let table = match read.open_table(definition) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(table.get(key)?.map(|value| value.value()))
+}
+
+fn write_redb_channel_pts<K: redb::Key + 'static>(
+    db: &Database,
+    definition: TableDefinition<'_, K, i32>,
+    key: K::SelfType<'_>,
+    pts: i32,
+) -> Result<(), StorageError> {
+    let write = db.begin_write()?;
+    {
+        let mut table = write.open_table(definition)?;
+        if table.get(&key)?.is_some_and(|value| value.value() >= pts) {
+            return Ok(());
+        }
+        table.insert(key, pts)?;
     }
     write.commit()?;
     Ok(())
@@ -427,6 +503,50 @@ impl Storage {
         }
     }
 
+    pub(crate) fn channel_update_pts(&self, channel_id: i64) -> Result<Option<i32>, StorageError> {
+        match &self.backend {
+            Backend::Redb(db) => read_redb_channel_pts(db, CHANNEL_UPDATE_PTS, channel_id),
+            Backend::Shared { db, account } => read_redb_channel_pts(
+                db,
+                SHARED_CHANNEL_UPDATE_PTS,
+                (account.key(), channel_id),
+            ),
+            Backend::Memory(state) => Ok(state
+                .lock()
+                .unwrap()
+                .channel_update_pts
+                .get(&channel_id)
+                .copied()),
+        }
+    }
+
+    pub(crate) fn advance_channel_update_pts(
+        &self,
+        channel_id: i64,
+        pts: i32,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            Backend::Redb(db) => write_redb_channel_pts(db, CHANNEL_UPDATE_PTS, channel_id, pts),
+            Backend::Shared { db, account } => write_redb_channel_pts(
+                db,
+                SHARED_CHANNEL_UPDATE_PTS,
+                (account.key(), channel_id),
+                pts,
+            ),
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                if state
+                    .channel_update_pts
+                    .get(&channel_id)
+                    .is_none_or(|current| *current < pts)
+                {
+                    state.channel_update_pts.insert(channel_id, pts);
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn peer(&self, kind: PeerKind, id: i64) -> Result<Option<i64>, StorageError> {
         match &self.backend {
             Backend::Redb(db) => {
@@ -441,7 +561,16 @@ impl Storage {
                     .get((account.key(), kind as u8, id))?
                     .map(|value| value.value()))
             }
-            Backend::Memory(state) => Ok(state.lock().unwrap().peers.get(&(kind as u8, id)).copied()),
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                let stamp = state.tick();
+                if let Some(entry) = state.peers.get_mut(&(kind as u8, id)) {
+                    entry.1 = stamp;
+                    Ok(Some(entry.0))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -477,7 +606,16 @@ impl Storage {
                     .get((account.key(), user_id))?
                     .map(|value| value.value().to_string()))
             }
-            Backend::Memory(state) => Ok(state.lock().unwrap().user_names.get(&user_id).cloned()),
+            Backend::Memory(state) => {
+                let mut state = state.lock().unwrap();
+                let stamp = state.tick();
+                if let Some(entry) = state.user_names.get_mut(&user_id) {
+                    entry.1 = stamp;
+                    Ok(Some(entry.0.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -520,13 +658,16 @@ impl Storage {
                     } else {
                         access_hash
                     };
+                    let stamp = state.tick();
                     if let Some(access_hash) = access_hash {
-                        state.peers.insert((kind as u8, id), access_hash);
+                        state.peers.insert((kind as u8, id), (access_hash, stamp));
                     }
                     if let Some(name) = name {
-                        state.user_names.insert(id, name);
+                        state.user_names.insert(id, (name, stamp));
                     }
                 }
+                state.evict_peers_if_needed();
+                state.evict_names_if_needed();
                 Ok(())
             }
         }
@@ -791,6 +932,57 @@ mod tests {
         low.join().unwrap();
         high.join().unwrap();
         assert_eq!(storage.update_state().unwrap().unwrap().pts, 100);
+    }
+
+    #[test]
+    fn channel_update_pts_is_missing_on_legacy_database_then_reopens() {
+        let dir = TestDir::new();
+        {
+            let storage = Storage::open(dir.db_path()).unwrap();
+            assert_eq!(storage.channel_update_pts(7).unwrap(), None);
+            storage.advance_channel_update_pts(7, 12).unwrap();
+            storage.advance_channel_update_pts(7, 11).unwrap();
+            assert_eq!(storage.channel_update_pts(7).unwrap(), Some(12));
+        }
+        let storage = Storage::open(dir.db_path()).unwrap();
+        assert_eq!(storage.channel_update_pts(7).unwrap(), Some(12));
+    }
+
+    #[test]
+    fn shared_channel_update_pts_is_isolated_and_reopens() {
+        let dir = TestDir::new();
+        let path = dir.db_path();
+        let first = shared_account(42, false, true);
+        let second = shared_account(43, false, true);
+        {
+            let shared = SharedStorage::open(&path).unwrap();
+            let first = shared.account(first);
+            let second = shared.account(second);
+            assert_eq!(first.channel_update_pts(7).unwrap(), None);
+            first.advance_channel_update_pts(7, 12).unwrap();
+            second.advance_channel_update_pts(7, 20).unwrap();
+            first.advance_channel_update_pts(7, 11).unwrap();
+            assert_eq!(first.channel_update_pts(7).unwrap(), Some(12));
+            assert_eq!(second.channel_update_pts(7).unwrap(), Some(20));
+        }
+        let shared = SharedStorage::open(&path).unwrap();
+        assert_eq!(
+            shared.account(first).channel_update_pts(7).unwrap(),
+            Some(12)
+        );
+        assert_eq!(
+            shared.account(second).channel_update_pts(7).unwrap(),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn memory_channel_update_pts_is_monotonic() {
+        let storage = Storage::in_memory().unwrap();
+        assert_eq!(storage.channel_update_pts(7).unwrap(), None);
+        storage.advance_channel_update_pts(7, 12).unwrap();
+        storage.advance_channel_update_pts(7, 11).unwrap();
+        assert_eq!(storage.channel_update_pts(7).unwrap(), Some(12));
     }
 
     #[test]

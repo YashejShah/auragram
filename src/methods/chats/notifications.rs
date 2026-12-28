@@ -18,8 +18,8 @@
 //  You should have received a copy of the GNU Affero General Public License v3.0
 //  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 
-use crate::{Client, ClientError};
 use crate::tl::generated::{functions, types};
+use crate::{Client, ClientError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -154,4 +154,160 @@ pub async fn unregister_device(
             Duration::from_secs(20),
         )
         .await
+}
+
+/// Per-chat notification changes for [`update_chat_notifications`]. Every
+/// field is optional; omitted fields keep their current values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatNotificationUpdate {
+    /// `Some(true)` mutes the chat, `Some(false)` unmutes it.
+    pub mute: Option<bool>,
+    /// Unmute time as Unix seconds. Only sent with `mute = Some(true)`;
+    /// defaults to forever. With `mute = Some(false)` the unmute time is
+    /// reset to zero, and with `mute` omitted no mute time is sent at all,
+    /// so unrelated settings never reset an existing mute.
+    pub mute_until: Option<i32>,
+    pub stories_muted: Option<bool>,
+    pub stories_hide_sender: Option<bool>,
+    pub show_previews: Option<bool>,
+}
+
+fn chat_notifications_request(
+    is_bot: bool,
+    peer: types::InputPeer,
+    update: ChatNotificationUpdate,
+) -> Result<functions::AccountUpdateNotifySettings, ClientError> {
+    if is_bot || matches!(peer, types::InputPeer::InputPeerEmpty(_)) {
+        return Err(ClientError::InvalidArgument(
+            "chat notification settings require a user session and concrete peer",
+        ));
+    }
+    let mute_until = match update.mute {
+        Some(true) => Some(update.mute_until.unwrap_or(i32::MAX)),
+        Some(false) => Some(0),
+        None => None,
+    };
+    Ok(functions::AccountUpdateNotifySettings {
+        peer: Box::new(
+            types::ctor::InputNotifyPeer {
+                peer: Box::new(peer),
+            }
+            .into(),
+        ),
+        settings: Box::new(
+            types::ctor::InputPeerNotifySettings {
+                show_previews: update.show_previews,
+                silent: update.mute,
+                mute_until,
+                sound: None,
+                stories_muted: update.stories_muted,
+                stories_hide_sender: update.stories_hide_sender,
+                stories_sound: None,
+            }
+            .into(),
+        ),
+    })
+}
+
+/// Update one chat's notification settings from a user session. Pass
+/// `mute = Some(true)` to mute, optionally with `mute_until` as a Unix
+/// timestamp (forever when omitted), or `mute = Some(false)` to unmute.
+/// Story and preview toggles are independent. Unlike PyroBlack, changing
+/// only unrelated settings never rewrites the mute expiry. The mutation is
+/// not retried.
+pub async fn update_chat_notifications(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    update: ChatNotificationUpdate,
+) -> Result<bool, ClientError> {
+    let request = chat_notifications_request(client.stored().is_bot, peer, update)?;
+    client
+        .invoke_with_retry(&request, Duration::from_secs(20), crate::RetryPolicy::Never)
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tl::{TlRead, TlWrite};
+    use types::ctor;
+
+    #[test]
+    fn chat_notifications_encode_mute_expiry_and_independent_toggles() {
+        let peer: types::InputPeer = ctor::InputPeerChat { chat_id: 17 }.into();
+
+        let muted = chat_notifications_request(
+            false,
+            peer.clone(),
+            ChatNotificationUpdate {
+                mute: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let types::InputPeerNotifySettings::InputPeerNotifySettings(value) =
+            *muted.settings.clone();
+        assert_eq!(value.silent, Some(true));
+        assert_eq!(value.mute_until, Some(i32::MAX));
+        assert!(value.show_previews.is_none());
+
+        let timed = chat_notifications_request(
+            false,
+            peer.clone(),
+            ChatNotificationUpdate {
+                mute: Some(true),
+                mute_until: Some(1_700_000_000),
+                stories_muted: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let types::InputPeerNotifySettings::InputPeerNotifySettings(value) =
+            *timed.settings.clone();
+        assert_eq!(value.mute_until, Some(1_700_000_000));
+        assert_eq!(value.stories_muted, Some(true));
+
+        let unmuted = chat_notifications_request(
+            false,
+            peer.clone(),
+            ChatNotificationUpdate {
+                mute: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let types::InputPeerNotifySettings::InputPeerNotifySettings(value) =
+            *unmuted.settings.clone();
+        assert_eq!(value.mute_until, Some(0));
+
+        let unrelated = chat_notifications_request(
+            false,
+            peer.clone(),
+            ChatNotificationUpdate {
+                show_previews: Some(false),
+                mute_until: Some(123),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let types::InputPeerNotifySettings::InputPeerNotifySettings(value) =
+            *unrelated.settings.clone();
+        assert_eq!(value.mute_until, None);
+        assert_eq!(value.silent, None);
+        assert_eq!(value.show_previews, Some(false));
+
+        let bytes = unrelated.write_vec();
+        let mut body = bytes.as_slice();
+        let _decoded = functions::AccountUpdateNotifySettings::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+
+        assert!(
+            chat_notifications_request(true, peer.clone(), ChatNotificationUpdate::default())
+                .is_err()
+        );
+        let empty: types::InputPeer = ctor::InputPeerEmpty {}.into();
+        assert!(
+            chat_notifications_request(false, empty, ChatNotificationUpdate::default()).is_err()
+        );
+    }
 }

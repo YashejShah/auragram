@@ -36,6 +36,8 @@ pub(super) const SHARED_USER_NAMES: TableDefinition<(AccountKey, i64), &str> =
     TableDefinition::new("user_names_v1");
 pub(super) const SHARED_PEER_COUNTS: TableDefinition<AccountKey, u64> =
     TableDefinition::new("peer_counts_v1");
+pub(super) const SHARED_CHANNEL_UPDATE_PTS: TableDefinition<(AccountKey, i64), i32> =
+    TableDefinition::new("channel_update_pts_v1");
 const SHARED_PAGE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Selects one Telegram account and environment within a shared database.

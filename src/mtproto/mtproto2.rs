@@ -19,6 +19,7 @@
 //  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 
 use super::crypto::{CryptoError, ige256_decrypt_inplace, ige256_encrypt_inplace, sha256};
+use super::transport::MAX_FRAME_SIZE;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -62,6 +63,67 @@ pub fn kdf(auth_key: &[u8; 256], msg_key: &[u8; 16], outgoing: bool) -> ([u8; 32
     (aes_key, aes_iv)
 }
 
+/// Transport-prefix length (Intermediate mode): 4 length bytes, 8 auth key
+/// id bytes, 16 message key bytes. The plaintext header is another 32 bytes.
+pub const FRAME_PREFIX_LEN: usize = 4 + 8 + 16;
+pub const PLAIN_HEADER_LEN: usize = 32;
+
+/// Build the unencrypted frame: serialize the body directly behind the
+/// plaintext header with the Intermediate transport prefix reserved, pad, and
+/// fill every plaintext header field. Splitting this from `seal_frame` lets
+/// callers serialize large payloads into their final resting place (one copy
+/// total) and then hand the owned frame to a blocking thread for the heavy
+/// hash-and-encrypt phase.
+pub fn frame_plaintext<F>(
+    msg_id: i64,
+    seq_no: i32,
+    salt: i64,
+    session_id: &[u8; 8],
+    body_len_hint: usize,
+    write_body: F,
+) -> Vec<u8>
+where
+    F: FnOnce(&mut Vec<u8>),
+{
+    let prefix = FRAME_PREFIX_LEN + PLAIN_HEADER_LEN;
+    let mut frame = Vec::with_capacity(prefix + body_len_hint + 32);
+    frame.resize(prefix, 0);
+    write_body(&mut frame);
+    let body_len = frame.len() - prefix;
+    let plaintext_len = PLAIN_HEADER_LEN + body_len;
+    let padding_len = (16 - ((plaintext_len + 12) % 16)) % 16 + 12;
+    let padding_start = frame.len();
+    frame.resize(padding_start + padding_len, 0);
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut frame[padding_start..]);
+    let plain = FRAME_PREFIX_LEN;
+    frame[plain..plain + 8].copy_from_slice(&salt.to_le_bytes());
+    frame[plain + 8..plain + 16].copy_from_slice(session_id);
+    frame[plain + 16..plain + 24].copy_from_slice(&msg_id.to_le_bytes());
+    frame[plain + 24..plain + 28].copy_from_slice(&seq_no.to_le_bytes());
+    frame[plain + 28..plain + 32].copy_from_slice(&(body_len as i32).to_le_bytes());
+    frame
+}
+
+/// Hash, key, and encrypt a frame built by `frame_plaintext` in place, then
+/// fill the transport prefix. This is the CPU-heavy phase and is safe to run
+/// on a blocking thread: it touches only the owned frame.
+pub fn seal_frame(
+    mut frame: Vec<u8>,
+    auth_key: &[u8; 256],
+    auth_key_id: &[u8; 8],
+) -> Result<Vec<u8>, MtprotoError> {
+    let digest = sha256(&[&auth_key[88..120], &frame[FRAME_PREFIX_LEN..]]);
+    let mut msg_key = [0u8; 16];
+    msg_key.copy_from_slice(&digest[8..24]);
+    let (aes_key, aes_iv) = kdf(auth_key, &msg_key, true);
+    ige256_encrypt_inplace(&mut frame[FRAME_PREFIX_LEN..], &aes_key, &aes_iv)?;
+    frame[4..12].copy_from_slice(auth_key_id);
+    frame[12..28].copy_from_slice(&msg_key);
+    let payload_len = frame.len() as i32 - 4;
+    frame[..4].copy_from_slice(&payload_len.to_le_bytes());
+    Ok(frame)
+}
+
 pub fn pack_serialized(
     msg_id: i64,
     seq_no: i32,
@@ -71,45 +133,35 @@ pub fn pack_serialized(
     auth_key: &[u8; 256],
     auth_key_id: &[u8; 8],
 ) -> Result<Vec<u8>, MtprotoError> {
-    let plaintext_len_without_padding = 32 + body.len();
-    let padding_len = (16 - ((plaintext_len_without_padding + 12) % 16)) % 16 + 12;
-    let plaintext_len = plaintext_len_without_padding + padding_len;
-    let mut packet = Vec::with_capacity(24 + plaintext_len);
-    packet.resize(24, 0);
-    packet.extend_from_slice(&salt.to_le_bytes());
-    packet.extend_from_slice(session_id);
-    packet.extend_from_slice(&msg_id.to_le_bytes());
-    packet.extend_from_slice(&seq_no.to_le_bytes());
-    packet.extend_from_slice(&(body.len() as i32).to_le_bytes());
-    packet.extend_from_slice(body);
-    let padding_start = packet.len();
-    packet.resize(padding_start + padding_len, 0);
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut packet[padding_start..]);
-
-    let digest = sha256(&[&auth_key[88..120], &packet[24..]]);
-    let mut msg_key = [0u8; 16];
-    msg_key.copy_from_slice(&digest[8..24]);
-    let (aes_key, aes_iv) = kdf(auth_key, &msg_key, true);
-    ige256_encrypt_inplace(&mut packet[24..], &aes_key, &aes_iv)?;
-    packet[..8].copy_from_slice(auth_key_id);
-    packet[8..24].copy_from_slice(&msg_key);
-    Ok(packet)
+    let frame = frame_plaintext(msg_id, seq_no, salt, session_id, body.len(), |out| {
+        out.extend_from_slice(body)
+    });
+    let sealed = seal_frame(frame, auth_key, auth_key_id)?;
+    // Historical shape: callers expect the packet without the 4-byte
+    // Intermediate length prefix.
+    Ok(sealed[4..].to_vec())
 }
 
 #[derive(Debug, Clone)]
 pub struct PlainMessage {
     pub msg_id: i64,
     pub seq_no: i32,
-    pub body: Vec<u8>,
+    /// Message body. Backed by the decrypted receive buffer, so cloning or
+    /// slicing it never copies payload bytes.
+    pub body: bytes::Bytes,
+}
+
+fn valid_encrypted_packet_len(len: usize) -> bool {
+    (24 + 32..=MAX_FRAME_SIZE).contains(&len) && (len - 24) % 16 == 0
 }
 
 pub fn unpack(
-    mut packet: Vec<u8>,
+    mut packet: bytes::BytesMut,
     session_id: &[u8; 8],
     auth_key: &[u8; 256],
     auth_key_id: &[u8; 8],
 ) -> Result<PlainMessage, MtprotoError> {
-    if packet.len() < 24 + 32 || (packet.len() - 24) % 16 != 0 {
+    if !valid_encrypted_packet_len(packet.len()) {
         return Err(MtprotoError::InvalidLength);
     }
     if &packet[..8] != auth_key_id {
@@ -119,38 +171,45 @@ pub fn unpack(
     msg_key.copy_from_slice(&packet[8..24]);
     let (aes_key, aes_iv) = kdf(auth_key, &msg_key, false);
     ige256_decrypt_inplace(&mut packet[24..], &aes_key, &aes_iv)?;
-    let mut data = packet;
-    data.drain(..24);
-    if data.len() < 32 + 12 {
+    // Plaintext layout inside packet[24..]: salt (8), session id (8),
+    // message id (8), seq no (4), body length (4), body, padding.
+    let plain_len = packet.len() - 24;
+    if plain_len < 32 + 12 {
         return Err(MtprotoError::InvalidLength);
     }
-    if &data[8..16] != session_id {
-        return Err(MtprotoError::SessionIdMismatch);
-    }
-    let digest = sha256(&[&auth_key[96..128], &data]);
-    if digest[8..24] != msg_key {
-        return Err(MtprotoError::MsgKeyMismatch);
-    }
-
-    let msg_id = i64::from_le_bytes(data[16..24].try_into().unwrap());
-    let seq_no = i32::from_le_bytes(data[24..28].try_into().unwrap());
-    let length = i32::from_le_bytes(data[28..32].try_into().unwrap()) as usize;
-    let payload = &data[32..];
-    if length > payload.len() {
-        return Err(MtprotoError::InvalidLength);
-    }
-    let padding_len = payload.len() - length;
-    if !(12..=1024).contains(&padding_len) || payload.len() % 4 != 0 {
-        return Err(MtprotoError::InvalidPadding);
-    }
-    let body_start = 32usize;
+    let (msg_id, seq_no, length, padding_len) = {
+        let plain = &packet[24..];
+        if &plain[8..16] != session_id {
+            return Err(MtprotoError::SessionIdMismatch);
+        }
+        let digest = sha256(&[&auth_key[96..128], plain]);
+        if digest[8..24] != msg_key {
+            return Err(MtprotoError::MsgKeyMismatch);
+        }
+        let msg_id = i64::from_le_bytes(plain[16..24].try_into().unwrap());
+        let seq_no = i32::from_le_bytes(plain[24..28].try_into().unwrap());
+        let length = i32::from_le_bytes(plain[28..32].try_into().unwrap()) as usize;
+        let payload_len = plain.len() - 32;
+        if length > payload_len {
+            return Err(MtprotoError::InvalidLength);
+        }
+        let padding_len = payload_len - length;
+        if !(12..=1024).contains(&padding_len) || payload_len % 4 != 0 {
+            return Err(MtprotoError::InvalidPadding);
+        }
+        (msg_id, seq_no, length, padding_len)
+    };
+    let _ = padding_len;
+    // Hand out a reference-counted slice of the decrypted receive buffer
+    // instead of shifting the plaintext with memmoves.
+    let body_start = 24 + 32;
     let body_end = body_start + length;
-    data.truncate(body_end);
-    data.drain(..body_start);
+    let backing = packet.freeze();
+    let body = backing.slice(body_start..body_end);
     Ok(PlainMessage {
         msg_id,
         seq_no,
-        body: data,
+        body,
     })
 }
 
@@ -209,10 +268,20 @@ mod tests {
         packet.extend_from_slice(&msg_key);
         packet.extend_from_slice(&encrypted);
 
-        let msg = unpack(packet.clone(), &session, &auth_key, &id).unwrap();
+        let msg = unpack(bytes::BytesMut::from(&packet[..]), &session, &auth_key, &id).unwrap();
         assert_eq!(msg.msg_id, 12345);
         assert_eq!(msg.seq_no, 2);
         assert_eq!(msg.body, body);
+    }
+
+    #[test]
+    fn encrypted_packet_len_bounds_alignment_and_transport_limit() {
+        assert!(valid_encrypted_packet_len(24 + 32));
+        assert!(!valid_encrypted_packet_len(24 + 31));
+        assert!(!valid_encrypted_packet_len(24 + 33));
+        assert!(valid_encrypted_packet_len(MAX_FRAME_SIZE - 8));
+        assert!(!valid_encrypted_packet_len(MAX_FRAME_SIZE + 8));
+        assert!(!valid_encrypted_packet_len(MAX_FRAME_SIZE - 7));
     }
 
     #[test]

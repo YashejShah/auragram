@@ -19,17 +19,103 @@
 //  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 
 use super::auth::AuthKey;
+use super::service::parse_rpc_error;
 use super::session::{Session, SessionError, SessionHandle};
-use super::transport::{ProxyConfig, TransportMode};
+use super::transport::{ProxyConfig, TransportError, TransportMode};
+use crate::tl::generated::functions;
 use crate::tl::{TlObject, TlRead};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+/// Caller-attested retry behavior for an RPC whose network outcome is ambiguous.
+///
+/// `Never` never resends bytes after they may have reached the server. The
+/// client may still connect before the initial send, and `Session` may resend
+/// protocol-level explicit rejections such as bad salts or message IDs.
+/// `RetrySafe` attests that the operation is read-only or idempotent when the
+/// same bytes are repeated, for example because the server deduplicates a random
+/// ID or file part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPolicy {
+    Never,
+    RetrySafe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryAction {
+    Return,
+    OutcomeUnknown,
+    Reconnect,
+    Wait,
+}
+
+impl RetryAction {
+    fn decide(policy: RetryPolicy, error: &SessionError, attempts: u8) -> Self {
+        match retry_action(policy, error) {
+            Self::Wait if attempts < 2 => Self::Wait,
+            Self::Reconnect if attempts < 5 => Self::Reconnect,
+            Self::Wait | Self::Reconnect => Self::OutcomeUnknown,
+            action => action,
+        }
+    }
+}
+
+fn retry_action(policy: RetryPolicy, error: &SessionError) -> RetryAction {
+    if matches!(error, SessionError::Timeout) {
+        return match policy {
+            RetryPolicy::RetrySafe => RetryAction::Wait,
+            RetryPolicy::Never => RetryAction::OutcomeUnknown,
+        };
+    }
+    if retryable_transport(error) {
+        return match policy {
+            RetryPolicy::RetrySafe => RetryAction::Reconnect,
+            RetryPolicy::Never => RetryAction::OutcomeUnknown,
+        };
+    }
+    RetryAction::Return
+}
+
+pub(crate) fn known_retry_policy(constructor: u32) -> RetryPolicy {
+    if matches!(
+        constructor,
+        functions::HelpGetConfig::CONSTRUCTOR_ID
+            | functions::UpdatesGetState::CONSTRUCTOR_ID
+            | functions::UpdatesGetDifference::CONSTRUCTOR_ID
+            | functions::UpdatesGetChannelDifference::CONSTRUCTOR_ID
+            | functions::UsersGetUsers::CONSTRUCTOR_ID
+            | functions::UsersGetFullUser::CONSTRUCTOR_ID
+            | functions::ChannelsGetChannels::CONSTRUCTOR_ID
+            | functions::ChannelsGetFullChannel::CONSTRUCTOR_ID
+            | functions::ChannelsGetMessages::CONSTRUCTOR_ID
+            | functions::MessagesGetHistory::CONSTRUCTOR_ID
+            | functions::MessagesGetMessages::CONSTRUCTOR_ID
+            | functions::MessagesGetDialogs::CONSTRUCTOR_ID
+            | functions::MessagesGetChats::CONSTRUCTOR_ID
+            | functions::MessagesGetReplies::CONSTRUCTOR_ID
+            | functions::ContactsResolveUsername::CONSTRUCTOR_ID
+            | functions::PhotosGetUserPhotos::CONSTRUCTOR_ID
+            | functions::UploadGetFile::CONSTRUCTOR_ID
+            | functions::UploadGetCdnFile::CONSTRUCTOR_ID
+            | functions::UploadGetCdnFileHashes::CONSTRUCTOR_ID
+            | functions::MessagesSendMessage::CONSTRUCTOR_ID
+            | functions::MessagesSendMedia::CONSTRUCTOR_ID
+            | functions::MessagesSendMultiMedia::CONSTRUCTOR_ID
+            | functions::MessagesForwardMessages::CONSTRUCTOR_ID
+            | functions::UploadSaveFilePart::CONSTRUCTOR_ID
+            | functions::UploadSaveBigFilePart::CONSTRUCTOR_ID
+    ) {
+        RetryPolicy::RetrySafe
+    } else {
+        RetryPolicy::Never
+    }
+}
+
 /// Reconnecting session facade. Individual TCP sessions are immutable; when
-/// the transport dies this type replaces the whole connection and retries the
-/// caller-owned operation instead of invoking a dead socket.
+/// the transport dies this type replaces the whole connection. Caller-owned
+/// operations are resent only where their retry policy permits it.
 pub struct ReliableSession {
     host: String,
     port: u16,
@@ -87,17 +173,16 @@ impl ReliableSession {
     }
 
     pub async fn session(&self) -> Result<Session, SessionError> {
-        if let Some(handle) = self.current.lock().await.as_ref() {
-            return Ok(handle.session());
+        let generation = self.generation.load(Ordering::Relaxed);
+        if let Some(session) = self.current_session().await {
+            if !session.is_closed() {
+                return Ok(session);
+            }
         }
-        self.reconnect(0).await?;
-        Ok(self
-            .current
-            .lock()
+        self.reconnect(generation).await?;
+        self.current_session()
             .await
-            .as_ref()
-            .ok_or(SessionError::ConnectionLost)?
-            .session())
+            .ok_or(SessionError::ConnectionLost)
     }
 
     pub async fn invoke<Q, R>(&self, query: &Q, timeout: Duration) -> Result<R, SessionError>
@@ -105,28 +190,29 @@ impl ReliableSession {
         Q: TlObject + Sync,
         R: TlRead,
     {
-        let mut attempts = 0u8;
-        loop {
-            let generation = self.generation.load(Ordering::Relaxed);
-            let session = match self.current_session().await {
-                Some(session) if !session.is_closed() => session,
-                _ => {
-                    self.reconnect(generation).await?;
-                    continue;
-                }
-            };
-            match session.invoke::<Q, R>(query, timeout).await {
-                Ok(result) => return Ok(result),
-                Err(err) if retryable_transport(&err) && attempts < 5 => {
-                    attempts += 1;
-                    self.reconnect(generation).await?;
-                }
-                Err(SessionError::Timeout) if attempts < 2 => {
-                    attempts += 1;
-                }
-                Err(err) => return Err(err),
-            }
+        self.invoke_with_retry(query, timeout, known_retry_policy(Q::CONSTRUCTOR_ID))
+            .await
+    }
+
+    pub async fn invoke_with_retry<Q, R>(
+        &self,
+        query: &Q,
+        timeout: Duration,
+        retry: RetryPolicy,
+    ) -> Result<R, SessionError>
+    where
+        Q: TlObject + Sync,
+        R: TlRead,
+    {
+        let body: Arc<[u8]> = Arc::from(query.object_vec());
+        let result = self
+            .invoke_serialized_arc_with_retry(body, true, timeout, retry)
+            .await?;
+        if let Some((code, message)) = parse_rpc_error(&result)? {
+            return Err(SessionError::Rpc { code, message });
         }
+        let mut cursor = result.as_slice();
+        Ok(R::read_body(&mut cursor)?)
     }
 
     pub async fn invoke_serialized(
@@ -135,7 +221,18 @@ impl ReliableSession {
         content_related: bool,
         timeout: Duration,
     ) -> Result<Vec<u8>, SessionError> {
-        self.invoke_serialized_arc(Arc::from(body), content_related, timeout)
+        self.invoke_serialized_with_retry(body, content_related, timeout, RetryPolicy::Never)
+            .await
+    }
+
+    pub async fn invoke_serialized_with_retry(
+        &self,
+        body: &[u8],
+        content_related: bool,
+        timeout: Duration,
+        retry: RetryPolicy,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.invoke_serialized_arc_with_retry(Arc::from(body), content_related, timeout, retry)
             .await
     }
 
@@ -145,14 +242,33 @@ impl ReliableSession {
         content_related: bool,
         timeout: Duration,
     ) -> Result<Vec<u8>, SessionError> {
+        self.invoke_serialized_arc_with_retry(body, content_related, timeout, RetryPolicy::Never)
+            .await
+    }
+
+    pub async fn invoke_serialized_arc_with_retry(
+        &self,
+        body: Arc<[u8]>,
+        content_related: bool,
+        timeout: Duration,
+        retry: RetryPolicy,
+    ) -> Result<Vec<u8>, SessionError> {
         let mut attempts = 0u8;
+        let mut ambiguous = None;
         loop {
             let generation = self.generation.load(Ordering::Relaxed);
             let session = match self.current_session().await {
                 Some(session) if !session.is_closed() => session,
                 _ => {
-                    self.reconnect(generation).await?;
-                    continue;
+                    if let Err(error) = self.reconnect(generation).await {
+                        return Err(terminal_error(error, ambiguous));
+                    }
+                    match self.current_session().await {
+                        Some(session) => session,
+                        None => {
+                            return Err(terminal_error(SessionError::Closed, ambiguous));
+                        }
+                    }
                 }
             };
             match session
@@ -160,14 +276,27 @@ impl ReliableSession {
                 .await
             {
                 Ok(result) => return Ok(result),
-                Err(err) if retryable_transport(&err) && attempts < 5 => {
-                    attempts += 1;
-                    self.reconnect(generation).await?;
-                }
-                Err(SessionError::Timeout) if attempts < 2 => {
-                    attempts += 1;
-                }
-                Err(err) => return Err(err),
+                Err(error) => match RetryAction::decide(retry, &error, attempts) {
+                    RetryAction::Return => return Err(terminal_error(error, ambiguous)),
+                    RetryAction::OutcomeUnknown => {
+                        return Err(SessionError::OutcomeUnknown {
+                            source: Box::new(error),
+                        });
+                    }
+                    action => {
+                        if ambiguous.is_none() {
+                            ambiguous = Some(error);
+                        }
+                        let backoff = Duration::from_millis(100u64 << attempts.min(4));
+                        attempts += 1;
+                        tokio::time::sleep(backoff).await;
+                        if action == RetryAction::Reconnect {
+                            if let Err(error) = self.reconnect(generation).await {
+                                return Err(terminal_error(error, ambiguous));
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -234,12 +363,128 @@ impl ReliableSession {
     }
 }
 
+fn terminal_error(error: SessionError, ambiguous: Option<SessionError>) -> SessionError {
+    match ambiguous {
+        Some(source) => SessionError::OutcomeUnknown {
+            source: Box::new(source),
+        },
+        None => error,
+    }
+}
+
 fn retryable_transport(err: &SessionError) -> bool {
     matches!(
         err,
         SessionError::ConnectionLost
             | SessionError::Closed
-            | SessionError::Transport(_)
-            | SessionError::Mtproto(_)
+            | SessionError::Transport(TransportError::Io(_) | TransportError::Closed)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_retry_policy_allowlists_only_attested_requests() {
+        assert_eq!(
+            known_retry_policy(functions::HelpGetConfig::CONSTRUCTOR_ID),
+            RetryPolicy::RetrySafe
+        );
+        assert_eq!(
+            known_retry_policy(functions::UpdatesGetChannelDifference::CONSTRUCTOR_ID),
+            RetryPolicy::RetrySafe
+        );
+        assert_eq!(
+            known_retry_policy(functions::MessagesSendMessage::CONSTRUCTOR_ID),
+            RetryPolicy::RetrySafe
+        );
+        assert_eq!(
+            known_retry_policy(functions::UploadSaveBigFilePart::CONSTRUCTOR_ID),
+            RetryPolicy::RetrySafe
+        );
+        assert_eq!(known_retry_policy(u32::MAX), RetryPolicy::Never);
+        assert_eq!(
+            known_retry_policy(functions::MessagesGetMessagesViews::CONSTRUCTOR_ID),
+            RetryPolicy::Never
+        );
+        assert_eq!(
+            known_retry_policy(functions::PaymentsGetPaymentForm::CONSTRUCTOR_ID),
+            RetryPolicy::Never
+        );
+    }
+
+    #[test]
+    fn retry_action_distinguishes_retry_exhaustion_and_deterministic_errors() {
+        assert_eq!(
+            RetryAction::decide(RetryPolicy::Never, &SessionError::Timeout, 0),
+            RetryAction::OutcomeUnknown
+        );
+        assert_eq!(
+            RetryAction::decide(RetryPolicy::RetrySafe, &SessionError::Timeout, 0),
+            RetryAction::Wait
+        );
+        assert_eq!(
+            RetryAction::decide(RetryPolicy::RetrySafe, &SessionError::Timeout, 2),
+            RetryAction::OutcomeUnknown
+        );
+        assert_eq!(
+            RetryAction::decide(RetryPolicy::RetrySafe, &SessionError::ConnectionLost, 0),
+            RetryAction::Reconnect
+        );
+        assert_eq!(
+            RetryAction::decide(RetryPolicy::RetrySafe, &SessionError::Closed, 5),
+            RetryAction::OutcomeUnknown
+        );
+        assert_eq!(
+            RetryAction::decide(
+                RetryPolicy::RetrySafe,
+                &SessionError::Transport(TransportError::InvalidFrameSize(5)),
+                0,
+            ),
+            RetryAction::Return
+        );
+        let rpc = SessionError::Rpc {
+            code: 400,
+            message: "fixture".into(),
+        };
+        assert_eq!(
+            RetryAction::decide(RetryPolicy::RetrySafe, &rpc, 0),
+            RetryAction::Return
+        );
+    }
+
+    #[test]
+    fn terminal_error_preserves_initial_ambiguity_after_later_failure() {
+        let rpc = SessionError::Rpc {
+            code: 400,
+            message: "fixture".into(),
+        };
+        assert!(matches!(
+            terminal_error(rpc, None),
+            SessionError::Rpc { code: 400, .. }
+        ));
+
+        let rpc = SessionError::Rpc {
+            code: 400,
+            message: "fixture".into(),
+        };
+        let result = terminal_error(rpc, Some(SessionError::Timeout));
+        let SessionError::OutcomeUnknown { source } = result else {
+            panic!("later failure must preserve ambiguous first outcome");
+        };
+        assert!(matches!(*source, SessionError::Timeout));
+    }
+
+    #[test]
+    fn deterministic_local_transport_errors_are_not_retryable() {
+        let invalid = SessionError::Transport(TransportError::InvalidFrameSize(5));
+        assert!(!retryable_transport(&invalid));
+        assert!(retryable_transport(&SessionError::ConnectionLost));
+        let io = SessionError::Transport(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "fixture reset",
+        )));
+        assert!(retryable_transport(&io));
+    }
 }

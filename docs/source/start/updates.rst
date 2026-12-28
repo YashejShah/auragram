@@ -34,4 +34,53 @@ Create a ``Dispatcher`` from your ``Arc<Client>``, register a handler with ``on`
    }).await;
    dispatcher.run().await?;
 
-Live handlers can overlap. Updates are not exactly-once or guaranteed gap-free: design idempotent handlers and reconcile with Telegram when completeness matters.
+Use ``on_in_group`` for PyroBlack-style ordered handling of each update.
+Lower group numbers run first; handlers in a group are considered in
+registration order. A matching handler returns ``HandlerPropagation::NextGroup``
+to skip its remaining group, ``Continue`` to try the next handler in that group,
+or ``Stop`` to skip all remaining ordered handlers for that update. Existing
+``on`` callbacks still run independently and are unaffected by propagation.
+
+Live handlers can overlap. Checkpoints advance in receive order after every
+earlier envelope finishes its handlers, so a crash, cancellation, or recovery
+can repeat an uncommitted prefix. Channel PTS cursors are stored separately
+for each account and channel. The first observed counted channel update only
+establishes its baseline; that update is not marked complete until its
+handlers finish. When Telegram reports a channel gap or ``UpdateChannelTooLong``,
+auragram performs targeted channel-difference recovery rather than sweeping
+every tracked channel at startup. If channel difference retention has expired,
+the server snapshot may omit old events; auragram logs a warning, delivers the
+available snapshot, and advances only after checked handlers finish.
+
+Delivery remains at-least-once rather than exactly-once, and there is no total
+event order across channels or between channel and account updates. If Telegram
+reports that the full account difference is too old to replay, auragram stops
+with an explicit recovery error rather than skipping history; reset the update
+cursor deliberately or reconcile manually. Consecutive gap recovery is also
+bounded: if neither account PTS/QTS/sequence nor channel PTS progress is
+committed, auragram retries at most five times with delays from 250 ms to 4
+seconds. Date-only checkpoint movement does not count as progress, even when
+the server keeps returning a newer date. ``run_forever`` resubscribes after
+transient failures but stops on this specific ``UpdateRecoveryStalled`` error
+rather than starting another unbounded cycle. Keep handler work short where
+practical, because long-running handlers delay checkpoint persistence.
+
+Conversations
+-------------
+
+Use ``wait_for_message`` to await an incoming message in a chat. If you are
+sending a prompt first, register with ``listen_for_message`` before sending it
+so a reply can arrive even before the send call returns. Use a sender filter
+in a group chat so another participant cannot satisfy the wait.
+
+.. code-block:: rust
+
+   let listener = dispatcher.listen_for_message(chat_id, auragram::UpdateFilter::FromUser(user_id));
+   auragram::messages::send_text(client.clone(), peer, "What is your name?").await?;
+   let reply = listener.wait(std::time::Duration::from_secs(30)).await?;
+
+The listener observes the first matching update without consuming it or
+waiting for regular handlers to finish. Dropping the listener or cancelling
+its wait unregisters it. This observes dispatcher delivery, including
+recovered updates. It does not guarantee durable delivery or prove the message
+was sent in reply to the prompt.

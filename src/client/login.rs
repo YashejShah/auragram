@@ -374,29 +374,12 @@ async fn unauthorized_client(
     Ok(client)
 }
 
-fn authorized_client_from_session(
-    client: &Arc<Client>,
-    authorization: types::AuthAuthorization,
-) -> Result<Arc<Client>, ClientError> {
-    let user_id = match authorization {
-        types::AuthAuthorization::AuthAuthorization(value) => match *value.user {
-            types::User::User(user) => user.id as u64,
-            types::User::UserEmpty(_) => return Err(ClientError::UnexpectedResponse),
-        },
-        types::AuthAuthorization::AuthAuthorizationSignUpRequired(_) => {
-            return Err(ClientError::UnexpectedResponse);
-        }
-    };
-    let stored = StoredSession {
-        user_id,
-        ..client.stored.clone()
-    };
-    Ok(Arc::new(Client::with_primary(
-        client.storage.clone(),
-        stored,
-        client.params.clone(),
-        client.primary.clone(),
-    )))
+fn qr_login_url(token: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "tg://login?token={}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
+    )
 }
 
 pub enum QrLoginStart {
@@ -423,11 +406,7 @@ impl QrLogin {
     }
 
     pub fn login_url(&self) -> String {
-        use base64::Engine;
-        format!(
-            "tg://login?token={}",
-            base64::engine::general_purpose::STANDARD.encode(&self.token)
-        )
+        qr_login_url(&self.token)
     }
 
     pub async fn start(
@@ -437,8 +416,7 @@ impl QrLogin {
         dc_id: u8,
         params: ClientParams,
     ) -> Result<QrLoginStart, ClientError> {
-        let client = unauthorized_client(storage, api_id, dc_id, params.clone()).await?;
-        client.initialize_session(&client.primary).await?;
+        let client = unauthorized_client(storage, api_id, dc_id, params).await?;
         let response: types::AuthLoginToken = client
             .primary
             .invoke(
@@ -450,14 +428,13 @@ impl QrLogin {
                 Duration::from_secs(20),
             )
             .await?;
-        Self::handle_login_token(client, api_id, api_hash, params, response).await
+        Self::handle_login_token(client, api_id, api_hash, response).await
     }
 
     async fn handle_login_token(
         client: Arc<Client>,
         api_id: i32,
         api_hash: String,
-        params: ClientParams,
         response: types::AuthLoginToken,
     ) -> Result<QrLoginStart, ClientError> {
         match response {
@@ -469,32 +446,18 @@ impl QrLogin {
                 token: value.token.0,
             })),
             types::AuthLoginToken::AuthLoginTokenSuccess(value) => {
-                let authorized = authorized_client_from_session(&client, *value.authorization)?;
-                authorized.initialize_session(&authorized.primary).await?;
-                authorized.storage.save_session(authorized.stored())?;
+                let authorized =
+                    PhoneLogin::finalize_authorization(&client, *value.authorization).await?;
                 Ok(QrLoginStart::Authorized(authorized))
             }
             types::AuthLoginToken::AuthLoginTokenMigrateTo(value) => {
-                let storage = client.storage.clone();
-                client.close().await;
-                let migrated =
-                    unauthorized_client(storage, api_id, value.dc_id as u8, params).await?;
-                migrated.initialize_session(&migrated.primary).await?;
-                let response: types::AuthLoginToken = migrated
-                    .primary
-                    .invoke(
-                        &functions::AuthImportLoginToken {
-                            token: TlBytes(value.token.0),
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?;
+                let (migrated, response) =
+                    Self::import_migrated_token(&client, api_id, value).await?;
                 match response {
                     types::AuthLoginToken::AuthLoginTokenSuccess(success) => {
                         let authorized =
-                            authorized_client_from_session(&migrated, *success.authorization)?;
-                        authorized.initialize_session(&authorized.primary).await?;
-                        authorized.storage.save_session(authorized.stored())?;
+                            PhoneLogin::finalize_authorization(&migrated, *success.authorization)
+                                .await?;
                         Ok(QrLoginStart::Authorized(authorized))
                     }
                     types::AuthLoginToken::AuthLoginToken(pending) => {
@@ -512,6 +475,29 @@ impl QrLogin {
                 }
             }
         }
+    }
+
+    async fn import_migrated_token(
+        client: &Arc<Client>,
+        api_id: i32,
+        value: types::ctor::AuthLoginTokenMigrateTo,
+    ) -> Result<(Arc<Client>, types::AuthLoginToken), ClientError> {
+        let dc_id = u8::try_from(value.dc_id).map_err(|_| ClientError::UnexpectedResponse)?;
+        let migrated = unauthorized_client(
+            client.storage.clone(),
+            api_id,
+            dc_id,
+            client.params.clone(),
+        )
+        .await?;
+        let response = migrated
+            .primary
+            .invoke(
+                &functions::AuthImportLoginToken { token: value.token },
+                Duration::from_secs(20),
+            )
+            .await?;
+        Ok((migrated, response))
     }
 
     /// Poll Telegram once. Telegram only turns this into an authorization after
@@ -533,14 +519,32 @@ impl QrLogin {
             types::AuthLoginToken::AuthLoginToken(_) => Ok(QrLoginPoll::Pending),
             types::AuthLoginToken::AuthLoginTokenSuccess(value) => {
                 let authorized =
-                    authorized_client_from_session(&self.client, *value.authorization)?;
-                authorized.initialize_session(&authorized.primary).await?;
-                authorized.storage.save_session(authorized.stored())?;
+                    PhoneLogin::finalize_authorization(&self.client, *value.authorization).await?;
                 Ok(QrLoginPoll::Authorized(authorized))
             }
-            types::AuthLoginToken::AuthLoginTokenMigrateTo(_) => {
-                Err(ClientError::UnexpectedResponse)
+            types::AuthLoginToken::AuthLoginTokenMigrateTo(value) => {
+                let (migrated, response) =
+                    Self::import_migrated_token(&self.client, self.api_id, value).await?;
+                match response {
+                    types::AuthLoginToken::AuthLoginTokenSuccess(success) => {
+                        let authorized =
+                            PhoneLogin::finalize_authorization(&migrated, *success.authorization)
+                                .await?;
+                        Ok(QrLoginPoll::Authorized(authorized))
+                    }
+                    _ => Err(ClientError::UnexpectedResponse),
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_login_url_uses_base64url_without_padding() {
+        assert_eq!(qr_login_url(&[0xfb, 0xff]), "tg://login?token=-_8");
     }
 }

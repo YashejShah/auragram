@@ -51,7 +51,7 @@ pub struct IncomingMessage {
     pub msg_id: i64,
     pub seq_no: i32,
     pub constructor_id: u32,
-    pub body: Vec<u8>,
+    pub body: bytes::Bytes,
     pub service: ServiceBody,
 }
 
@@ -59,7 +59,7 @@ pub struct IncomingMessage {
 pub enum ServiceBody {
     RpcResult {
         req_msg_id: i64,
-        result: Vec<u8>,
+        result: bytes::Bytes,
     },
     Pong {
         msg_id: i64,
@@ -142,56 +142,88 @@ pub fn parse_future_salts_object(object: &[u8]) -> Result<Vec<FutureSalt>, Servi
 }
 
 pub fn parse_incoming(message: &PlainMessage) -> Result<Vec<IncomingMessage>, ServiceParseError> {
-    parse_object(message.msg_id, message.seq_no, &message.body)
+    parse_object(message.msg_id, message.seq_no, &message.body, true)
+}
+
+pub(crate) fn parse_session_incoming(
+    message: &PlainMessage,
+) -> Result<Vec<IncomingMessage>, ServiceParseError> {
+    parse_object(message.msg_id, message.seq_no, &message.body, false)
 }
 
 fn parse_object(
     msg_id: i64,
     seq_no: i32,
-    object: &[u8],
+    object: &bytes::Bytes,
+    retain_rpc_body: bool,
 ) -> Result<Vec<IncomingMessage>, ServiceParseError> {
-    let mut cur = object;
-    let constructor = read_u32(&mut cur)?;
+    let mut cursor: &[u8] = object.as_ref();
+    let constructor = read_u32(&mut cursor)?;
+    // Byte position of the cursor tip inside `object`; the cursor only moves
+    // forward, so this is exact at every step.
+    let pos = |cursor: &[u8]| object.len() - cursor.len();
     match constructor {
         MSG_CONTAINER => {
-            let count = read_i32(&mut cur)?;
+            let count = read_i32(&mut cursor)?;
             if count < 0 || count > 1024 {
                 return Err(ServiceParseError::Truncated);
             }
             let mut out = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                let inner_msg_id = read_i64(&mut cur)?;
-                let inner_seq_no = read_i32(&mut cur)?;
-                let len = read_i32(&mut cur)?;
-                if len < 4 || len as usize > cur.len() {
+                let inner_msg_id = read_i64(&mut cursor)?;
+                let inner_seq_no = read_i32(&mut cursor)?;
+                let len = read_i32(&mut cursor)?;
+                if len < 4 || len as usize > cursor.len() {
                     return Err(ServiceParseError::Truncated);
                 }
-                let body = take(&mut cur, len as usize)?.to_vec();
-                out.extend(parse_object(inner_msg_id, inner_seq_no, &body)?);
+                let start = pos(cursor);
+                let end = start + len as usize;
+                take(&mut cursor, len as usize)?;
+                out.extend(parse_object(
+                    inner_msg_id,
+                    inner_seq_no,
+                    &object.slice(start..end),
+                    retain_rpc_body,
+                )?);
             }
             Ok(out)
         }
         GZIP_PACKED => {
-            let packed = read_bytes_payload(&mut cur)?;
+            let packed = read_bytes_payload(&mut cursor)?;
             let mut decoded = Vec::new();
             GzDecoder::new(&packed[..]).read_to_end(&mut decoded)?;
-            parse_object(msg_id, seq_no, &decoded)
+            parse_object(
+                msg_id,
+                seq_no,
+                &bytes::Bytes::from(decoded),
+                retain_rpc_body,
+            )
         }
         RPC_RESULT => {
-            let req_msg_id = read_i64(&mut cur)?;
-            let result = cur.to_vec();
-            let result = unwrap_gzip_object(&result)?;
+            let req_msg_id = read_i64(&mut cursor)?;
+            let result_start = pos(cursor);
+            let result = if cursor.len() >= 4
+                && u32::from_le_bytes(cursor[..4].try_into().unwrap()) == GZIP_PACKED
+            {
+                bytes::Bytes::from(unwrap_gzip_object(cursor)?)
+            } else {
+                object.slice(result_start..)
+            };
             Ok(vec![IncomingMessage {
                 msg_id,
                 seq_no,
                 constructor_id: constructor,
-                body: object.to_vec(),
+                body: if retain_rpc_body {
+                    object.clone()
+                } else {
+                    bytes::Bytes::new()
+                },
                 service: ServiceBody::RpcResult { req_msg_id, result },
             }])
         }
         PONG => {
-            let pong_msg_id = read_i64(&mut cur)?;
-            let ping_id = read_i64(&mut cur)?;
+            let pong_msg_id = read_i64(&mut cursor)?;
+            let ping_id = read_i64(&mut cursor)?;
             Ok(vec![simple(
                 msg_id,
                 seq_no,
@@ -204,9 +236,9 @@ fn parse_object(
             )])
         }
         BAD_MSG_NOTIFICATION => {
-            let bad_msg_id = read_i64(&mut cur)?;
-            let _bad_msg_seqno = read_i32(&mut cur)?;
-            let error_code = read_i32(&mut cur)?;
+            let bad_msg_id = read_i64(&mut cursor)?;
+            let _bad_msg_seqno = read_i32(&mut cursor)?;
+            let error_code = read_i32(&mut cursor)?;
             Ok(vec![simple(
                 msg_id,
                 seq_no,
@@ -219,10 +251,10 @@ fn parse_object(
             )])
         }
         BAD_SERVER_SALT => {
-            let bad_msg_id = read_i64(&mut cur)?;
-            let _bad_msg_seqno = read_i32(&mut cur)?;
-            let error_code = read_i32(&mut cur)?;
-            let new_server_salt = read_i64(&mut cur)?;
+            let bad_msg_id = read_i64(&mut cursor)?;
+            let _bad_msg_seqno = read_i32(&mut cursor)?;
+            let error_code = read_i32(&mut cursor)?;
+            let new_server_salt = read_i64(&mut cursor)?;
             Ok(vec![simple(
                 msg_id,
                 seq_no,
@@ -236,9 +268,9 @@ fn parse_object(
             )])
         }
         NEW_SESSION_CREATED => {
-            let _first_msg_id = read_i64(&mut cur)?;
-            let _unique_id = read_i64(&mut cur)?;
-            let server_salt = read_i64(&mut cur)?;
+            let _first_msg_id = read_i64(&mut cursor)?;
+            let _unique_id = read_i64(&mut cursor)?;
+            let server_salt = read_i64(&mut cursor)?;
             Ok(vec![simple(
                 msg_id,
                 seq_no,
@@ -255,17 +287,17 @@ fn parse_object(
             ServiceBody::MsgsAck,
         )]),
         FUTURE_SALTS => {
-            let _req_msg_id = read_i64(&mut cur)?;
-            let _now = read_i32(&mut cur)?;
-            let count = read_vector_count(&mut cur)?;
+            let _req_msg_id = read_i64(&mut cursor)?;
+            let _now = read_i32(&mut cursor)?;
+            let count = read_vector_count(&mut cursor)?;
             if count < 0 || count > 1024 {
                 return Err(ServiceParseError::Truncated);
             }
             let mut salts = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                let valid_since = read_i32(&mut cur)?;
-                let valid_until = read_i32(&mut cur)?;
-                let salt = read_i64(&mut cur)?;
+                let valid_since = read_i32(&mut cursor)?;
+                let valid_until = read_i32(&mut cursor)?;
+                let salt = read_i64(&mut cursor)?;
                 salts.push(FutureSalt {
                     valid_since,
                     valid_until,
@@ -294,14 +326,14 @@ fn simple(
     msg_id: i64,
     seq_no: i32,
     constructor_id: u32,
-    object: &[u8],
+    object: &bytes::Bytes,
     service: ServiceBody,
 ) -> IncomingMessage {
     IncomingMessage {
         msg_id,
         seq_no,
         constructor_id,
-        body: object.to_vec(),
+        body: object.clone(),
         service,
     }
 }
@@ -348,7 +380,7 @@ mod tests {
         let msgs = parse_incoming(&PlainMessage {
             msg_id: 1,
             seq_no: 0,
-            body,
+            body: bytes::Bytes::from(body.clone()),
         })
         .unwrap();
         assert!(matches!(
@@ -358,5 +390,66 @@ mod tests {
                 ping_id: 456
             }
         ));
+
+        let session_msgs = parse_session_incoming(&PlainMessage {
+            msg_id: 1,
+            seq_no: 0,
+            body: bytes::Bytes::from(body.clone()),
+        })
+        .unwrap();
+        assert_eq!(session_msgs[0].body, body);
+    }
+
+    #[test]
+    fn session_parser_drops_only_containerized_rpc_result_envelope_bytes() {
+        let req_msg_id = 777i64;
+        let result = vec![0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4];
+        let mut rpc = RPC_RESULT.to_le_bytes().to_vec();
+        rpc.extend_from_slice(&req_msg_id.to_le_bytes());
+        rpc.extend_from_slice(&result);
+
+        let mut container = MSG_CONTAINER.to_le_bytes().to_vec();
+        container.extend_from_slice(&1i32.to_le_bytes());
+        container.extend_from_slice(&42i64.to_le_bytes());
+        container.extend_from_slice(&3i32.to_le_bytes());
+        container.extend_from_slice(&(rpc.len() as i32).to_le_bytes());
+        container.extend_from_slice(&rpc);
+
+        let public = parse_incoming(&PlainMessage {
+            msg_id: 1,
+            seq_no: 0,
+            body: bytes::Bytes::from(container.clone()),
+        })
+        .unwrap();
+        assert_eq!(public.len(), 1);
+        assert_eq!(public[0].msg_id, 42);
+        assert_eq!(public[0].body, rpc);
+        let ServiceBody::RpcResult {
+            req_msg_id: public_req,
+            result: public_result,
+        } = &public[0].service
+        else {
+            panic!("container fixture must contain an RPC result");
+        };
+        assert_eq!(*public_req, req_msg_id);
+        assert_eq!(*public_result, result);
+
+        let session = parse_session_incoming(&PlainMessage {
+            msg_id: 1,
+            seq_no: 0,
+            body: bytes::Bytes::from(container),
+        })
+        .unwrap();
+        assert_eq!(session.len(), 1);
+        assert!(session[0].body.is_empty());
+        let ServiceBody::RpcResult {
+            req_msg_id: session_req,
+            result: session_result,
+        } = &session[0].service
+        else {
+            panic!("container fixture must contain an RPC result");
+        };
+        assert_eq!(*session_req, req_msg_id);
+        assert_eq!(*session_result, result);
     }
 }

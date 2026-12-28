@@ -20,6 +20,7 @@
 
 //! Telegram TL runtime used by auragram's generated schema.
 
+pub mod entities_gen;
 pub mod error;
 pub mod generated;
 pub mod primitives;
@@ -43,6 +44,52 @@ pub trait TlWrite {
 /// Types that can be deserialized from a body with no leading constructor id.
 pub trait TlRead: Sized {
     fn read_body(cur: &mut &[u8]) -> TlResult<Self>;
+}
+
+/// Shallow scan for entities embedded in an invoke response, mirroring
+/// PyroBlack: responses carrying top-level `users`/`chats` constructor fields
+/// expose them here so the client can cache access hashes automatically
+/// instead of relying on every method to remember. Implementations are
+/// generated for the schema types; the default finds nothing.
+pub trait TlEntities {
+    fn entity_users(&self) -> &[generated::types::User] {
+        &[]
+    }
+
+    fn entity_chats(&self) -> &[generated::types::Chat] {
+        &[]
+    }
+}
+
+impl TlEntities for bool {}
+impl TlEntities for i32 {}
+impl TlEntities for i64 {}
+impl TlEntities for u32 {}
+impl TlEntities for u64 {}
+impl TlEntities for f64 {}
+impl TlEntities for String {}
+impl<T> TlEntities for Vec<T> {}
+// Option delegates like Box: an absent value scans empty, a present one
+// scans its contents. A blanket empty impl here would silently swallow any
+// future delegation routed through an optional field, the same shadowing
+// trap the Box impl originally had.
+impl<T: TlEntities> TlEntities for Option<T> {
+    fn entity_users(&self) -> &[generated::types::User] {
+        self.as_ref().map_or(&[], |inner| inner.entity_users())
+    }
+
+    fn entity_chats(&self) -> &[generated::types::Chat] {
+        self.as_ref().map_or(&[], |inner| inner.entity_chats())
+    }
+}
+impl<T: TlEntities> TlEntities for Box<T> {
+    fn entity_users(&self) -> &[generated::types::User] {
+        (**self).entity_users()
+    }
+
+    fn entity_chats(&self) -> &[generated::types::Chat] {
+        (**self).entity_chats()
+    }
 }
 
 /// A TL constructor or RPC function.

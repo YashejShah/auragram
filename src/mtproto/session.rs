@@ -21,10 +21,10 @@
 use super::auth::AuthKey;
 use super::crypto::random_bytes;
 use super::msg_id::{next_msg_id, sync_msg_id};
-use super::mtproto2::{MtprotoError, pack_serialized, unpack};
+use super::mtproto2::{MtprotoError, frame_plaintext, seal_frame, unpack};
 use super::service::{
-    FutureSalt, ServiceBody, ServiceParseError, parse_future_salts_object, parse_incoming,
-    parse_rpc_error,
+    FutureSalt, ServiceBody, ServiceParseError, parse_future_salts_object, parse_rpc_error,
+    parse_session_incoming,
 };
 use super::transport::{
     ProxyConfig, TcpTransport, TcpTransportWriter, TransportError, TransportMode,
@@ -32,7 +32,8 @@ use super::transport::{
 use crate::tl::{TlObject, TlRead};
 use dashmap::DashMap;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -59,6 +60,11 @@ pub enum SessionError {
     ConnectionLost,
     #[error("session is closed")]
     Closed,
+    #[error("RPC outcome unknown; the server may have applied the request: {source}")]
+    OutcomeUnknown {
+        #[source]
+        source: Box<SessionError>,
+    },
     #[error("RPC error {code}: {message}")]
     Rpc { code: i32, message: String },
     #[error("bad msg notification {0}")]
@@ -71,7 +77,46 @@ pub enum SessionError {
     CryptoTaskFailed,
 }
 
-type PendingResult = Result<Vec<u8>, SessionError>;
+impl SessionError {
+    pub fn flood_wait(&self) -> Option<Duration> {
+        let Self::Rpc { code: 420, message } = self else {
+            return None;
+        };
+        let seconds = message
+            .strip_prefix("FLOOD_WAIT_")
+            .or_else(|| message.strip_prefix("FLOOD_PREMIUM_WAIT_"))?;
+        if seconds.is_empty() || !seconds.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(Duration::from_secs(seconds.parse().ok()?))
+    }
+}
+
+type PendingResult = Result<bytes::Bytes, SessionError>;
+
+/// Wire-order pipeline for outgoing frames. MTProto requires message ids to
+/// reach the server in monotonically increasing order, so frames must be
+/// written in ascending id sequence even when several lanes encrypt in
+/// parallel. `next_msg_id` is strictly monotonic across threads, so the id
+/// ordering itself is the required write order: lanes register a pending
+/// slot, encrypt *outside* any lock, and whichever lane holds the head of the
+/// queue drains every contiguous ready frame. Encryption of independent
+/// requests therefore overlaps fully while the socket writes stay ordered.
+struct WritePipe {
+    writer: TcpTransportWriter,
+    slots: std::collections::BTreeMap<i64, WriteSlot>,
+    /// Intermediate mode frames carry their length prefix in the same
+    /// buffer, enabling single-write sends. Other modes reuse the frame
+    /// after the prefix.
+    intermediate: bool,
+}
+
+enum WriteSlot {
+    /// Id allocated; the owning lane is still serializing/encrypting.
+    Pending,
+    /// Fully sealed frame, ready to write.
+    Ready { frame: Vec<u8> },
+}
 
 struct SessionInner {
     auth_key: [u8; 256],
@@ -80,7 +125,10 @@ struct SessionInner {
     salt: AtomicI64,
     content_related_sent: AtomicI32,
     closed: AtomicBool,
-    writer: Mutex<TcpTransportWriter>,
+    // In-flight frame sends, used to decide whether parallel sealing can
+    // overlap with other lanes at all.
+    active_sends: AtomicUsize,
+    write_pipe: Mutex<WritePipe>,
     pending: DashMap<i64, oneshot::Sender<PendingResult>>,
     updates: StdMutex<Option<broadcast::Sender<Vec<u8>>>>,
     pending_acks: Mutex<Vec<i64>>,
@@ -88,6 +136,23 @@ struct SessionInner {
     salt_valid_until: AtomicI64,
     future_salts_requested_at: AtomicI64,
     received_msg_ids: StdMutex<BTreeSet<i64>>,
+}
+
+struct OutgoingRequest<'a> {
+    inner: &'a SessionInner,
+    pending: Option<i64>,
+    writing: bool,
+}
+
+impl Drop for OutgoingRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.pending {
+            self.inner.pending.remove(&id);
+        }
+        if self.writing {
+            mark_closed(self.inner, SessionError::ConnectionLost);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -161,7 +226,8 @@ impl Session {
         } else {
             TcpTransport::connect(host, port, mode).await?
         };
-        let (mut reader, writer) = transport.into_split();
+        let intermediate = mode == TransportMode::Intermediate;
+        let (reader, writer) = transport.into_split();
         let (updates, _) = broadcast::channel(1024);
         let inner = Arc::new(SessionInner {
             auth_key: auth_key.key,
@@ -170,7 +236,12 @@ impl Session {
             salt: AtomicI64::new(auth_key.server_salt),
             content_related_sent: AtomicI32::new(0),
             closed: AtomicBool::new(false),
-            writer: Mutex::new(writer),
+            active_sends: AtomicUsize::new(0),
+        write_pipe: Mutex::new(WritePipe {
+                writer,
+                slots: std::collections::BTreeMap::new(),
+                intermediate,
+            }),
             pending: DashMap::new(),
             updates: StdMutex::new(Some(updates)),
             pending_acks: Mutex::new(Vec::new()),
@@ -183,114 +254,107 @@ impl Session {
             inner: inner.clone(),
         };
         let reader_inner = inner.clone();
+        // One task reads, decrypts and dispatches. Socket bytes arrive
+        // through single cancellation-safe reads, so filling the buffer can
+        // race decryption completions inside `select!` without ever dropping
+        // half a frame, and small frames never pay an extra task hop.
+        let frames = reader.into_frame_reader();
         let reader_task = tokio::spawn(async move {
-            loop {
+            use futures::stream::StreamExt as _;
+            type UnpackOutcome = Option<super::mtproto2::PlainMessage>;
+            type UnpackFuture =
+                std::pin::Pin<Box<dyn std::future::Future<Output = UnpackOutcome> + Send>>;
+            let mut inflight: futures::stream::FuturesOrdered<UnpackFuture> =
+                futures::stream::FuturesOrdered::new();
+            let mut frames = frames;
+            // Decryption of large frames runs on the blocking pool so lanes
+            // pipeline across cores; `FuturesOrdered` keeps dispatch in exact
+            // wire order regardless of completion order. Small frames decrypt
+            // inline when polled, avoiding pool round-trip latency.
+            const MAX_INFLIGHT: usize = 8;
+            'outer: loop {
                 if reader_inner.closed.load(Ordering::Relaxed) {
                     break;
                 }
-                let packet = match reader.recv().await {
-                    Ok(packet) => packet,
-                    Err(err) => {
-                        mark_closed(&reader_inner, transport_failure(err));
+                // Dispatch whatever the buffer already holds before waiting
+                // on the socket again; several frames often share one read.
+                // Drain the buffer first so the offload decision can see the
+                // whole batch: a frame that arrived alone decrypts inline,
+                // while one in a batch overlaps its decryption with the
+                // others through the blocking pool.
+                let mut extracted_batch = Vec::new();
+                while inflight.len() + extracted_batch.len() < MAX_INFLIGHT {
+                    let Some(extracted) = frames.try_extract() else {
                         break;
+                    };
+                    extracted_batch.push(extracted);
+                }
+                for extracted in extracted_batch {
+                    let packet = match extracted {
+                        Ok(packet) => packet,
+                        Err(err) => {
+                            mark_closed(&reader_inner, transport_failure(err));
+                            break 'outer;
+                        }
+                    };
+                    if packet.len() == 4 {
+                        let code = -i32::from_le_bytes(packet[..4].try_into().unwrap());
+                        let err = if code == 404 {
+                            SessionError::AuthKeyUnregistered
+                        } else {
+                            SessionError::ConnectionLost
+                        };
+                        mark_closed(&reader_inner, err);
+                        break 'outer;
                     }
-                };
-                if packet.len() == 4 {
-                    let code = -i32::from_le_bytes(packet[..4].try_into().unwrap());
-                    let err = if code == 404 {
-                        SessionError::AuthKeyUnregistered
+                    let session_id = reader_inner.session_id;
+                    let auth_key = reader_inner.auth_key;
+                    let auth_key_id = reader_inner.auth_key_id;
+                    // Parallel decryption only pays when there is other
+                    // work to overlap with. The decisive signal is how many
+                    // invokes the application itself has outstanding: reader
+                    // state cannot see it, since a pipelined lane's frame
+                    // typically arrives only after the previous lane's frame
+                    // completed. With several invokes awaiting responses the
+                    // frame offloads to the blocking pool even when it arrives
+                    // alone; a truly serial workload decrypts inline and skips
+                    // the pool round trip.
+                    let outstanding = reader_inner.pending.len();
+                    let solo = outstanding <= 1 && inflight.is_empty();
+                    if packet.len() >= 32 * 1024 && !solo {
+                        let job: UnpackFuture = Box::pin(async move {
+                            tokio::task::spawn_blocking(move || {
+                                unpack(packet, &session_id, &auth_key, &auth_key_id).ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        });
+                        inflight.push_back(job);
                     } else {
-                        SessionError::ConnectionLost
-                    };
-                    mark_closed(&reader_inner, err);
-                    break;
-                }
-                let plain = match unpack(
-                    packet,
-                    &reader_inner.session_id,
-                    &reader_inner.auth_key,
-                    &reader_inner.auth_key_id,
-                ) {
-                    Ok(plain) => plain,
-                    Err(_) => continue,
-                };
-                let messages = match parse_incoming(&plain) {
-                    Ok(messages) => messages,
-                    Err(_) => continue,
-                };
-                let mut acks = Vec::new();
-                for message in messages {
-                    if is_replay(&reader_inner, message.msg_id) {
-                        continue;
-                    }
-                    if message.seq_no % 2 != 0 {
-                        acks.push(message.msg_id);
-                    }
-                    match message.service {
-                        ServiceBody::RpcResult { req_msg_id, result } => {
-                            let outcome = match parse_rpc_error(&result) {
-                                Ok(Some((code, message))) => {
-                                    Err(SessionError::Rpc { code, message })
-                                }
-                                Ok(None) => Ok(result),
-                                Err(err) => Err(err.into()),
-                            };
-                            complete(&reader_inner, req_msg_id, outcome);
-                        }
-                        ServiceBody::Pong { msg_id, .. } => {
-                            complete(&reader_inner, msg_id, Ok(message.body));
-                        }
-                        ServiceBody::BadMsgNotification {
-                            bad_msg_id,
-                            error_code,
-                        } => {
-                            if (16..=17).contains(&error_code) {
-                                sync_msg_id(message.msg_id, error_code == 16);
-                            }
-                            complete(
-                                &reader_inner,
-                                bad_msg_id,
-                                Err(SessionError::BadMsgNotification(error_code)),
-                            );
-                        }
-                        ServiceBody::BadServerSalt {
-                            bad_msg_id,
-                            new_server_salt,
-                            ..
-                        } => {
-                            reader_inner.salt.store(new_server_salt, Ordering::Relaxed);
-                            reader_inner
-                                .salt_valid_until
-                                .store(unix_time() + 1800, Ordering::Relaxed);
-                            complete(&reader_inner, bad_msg_id, Err(SessionError::BadServerSalt));
-                        }
-                        ServiceBody::NewSessionCreated { server_salt } => {
-                            reader_inner.salt.store(server_salt, Ordering::Relaxed);
-                            reader_inner
-                                .salt_valid_until
-                                .store(unix_time() + 1800, Ordering::Relaxed);
-                        }
-                        ServiceBody::Other => {
-                            if let Ok(updates) = reader_inner.updates.lock() {
-                                if let Some(sender) = updates.as_ref() {
-                                    let _ = sender.send(message.body);
-                                }
-                            }
-                        }
-                        ServiceBody::FutureSalts { salts } => {
-                            store_future_salts(&reader_inner, salts);
-                        }
-                        ServiceBody::MsgsAck => {}
+                        let job: UnpackFuture = Box::pin(async move {
+                            unpack(packet, &session_id, &auth_key, &auth_key_id).ok()
+                        });
+                        inflight.push_back(job);
                     }
                 }
-                if !acks.is_empty() {
-                    let flush = {
-                        let mut pending = reader_inner.pending_acks.lock().await;
-                        pending.extend(acks);
-                        pending.len() >= 10
-                    };
-                    if flush {
-                        flush_acks(&reader_inner).await;
+                tokio::select! {
+                    filled = frames.fill(), if inflight.len() < MAX_INFLIGHT => {
+                        if let Err(err) = filled {
+                            if !reader_inner.closed.load(Ordering::Relaxed) {
+                                mark_closed(&reader_inner, transport_failure(err));
+                            }
+                            break;
+                        }
+                    }
+                    outcome = inflight.next(), if !inflight.is_empty() => {
+                        let Some(unpacked) = outcome else {
+                            continue;
+                        };
+                        let Some(plain) = unpacked else {
+                            continue;
+                        };
+                        dispatch_plain(&reader_inner, plain).await;
                     }
                 }
             }
@@ -372,27 +436,38 @@ impl Session {
         Q: TlObject + Sync,
         R: TlRead,
     {
-        let body = query.object_vec();
         let mut bad_salt_retries = 0u8;
         let mut bad_msg_retries = 0u8;
         loop {
-            match self.invoke_serialized(&body, true, timeout).await {
-                Ok(result) => {
-                    if let Some((code, message)) = parse_rpc_error(&result)? {
-                        return Err(SessionError::Rpc { code, message });
-                    }
-                    let mut cur = result.as_slice();
-                    return Ok(R::read_body(&mut cur)?);
-                }
-                Err(SessionError::BadServerSalt) if bad_salt_retries < 4 => {
+            // The query is serialized straight into the frame buffer, so the
+            // payload is copied exactly once even for large media parts.
+            let attempt = send_frame_request(
+                &self.inner,
+                |out| query.write_object(out),
+                256,
+                true,
+                true,
+                timeout,
+            )
+            .await;
+            match attempt? {
+                Some(Err(SessionError::BadServerSalt)) if bad_salt_retries < 4 => {
                     bad_salt_retries += 1;
                 }
-                Err(SessionError::BadMsgNotification(code))
+                Some(Err(SessionError::BadMsgNotification(code)))
                     if (16..=17).contains(&code) && bad_msg_retries < 2 =>
                 {
                     bad_msg_retries += 1;
                 }
-                Err(err) => return Err(err),
+                Some(result) => {
+                    let result = result?;
+                    if let Some((code, message)) = parse_rpc_error(&result)? {
+                        return Err(SessionError::Rpc { code, message });
+                    }
+                    let mut cur = result.as_ref();
+                    return Ok(R::read_body(&mut cur)?);
+                }
+                None => return Err(SessionError::ConnectionLost),
             }
         }
     }
@@ -428,7 +503,7 @@ impl Session {
                 {
                     bad_msg_retries += 1;
                 }
-                Some(result) => return result,
+                Some(result) => return result.map(|body| body.to_vec()),
                 None => return Err(SessionError::ConnectionLost),
             }
         }
@@ -511,6 +586,92 @@ async fn flush_acks(inner: &Arc<SessionInner>) {
     let _ = send_body(inner, Arc::from(ack), false, false, Duration::from_secs(2)).await;
 }
 
+async fn dispatch_plain(inner: &Arc<SessionInner>, plain: super::mtproto2::PlainMessage) {
+    let messages = match parse_session_incoming(&plain) {
+        Ok(messages) => messages,
+        Err(_) => return,
+    };
+    let mut acks = Vec::new();
+    for message in messages {
+        if is_replay(inner, message.msg_id) {
+            continue;
+        }
+        if message.seq_no % 2 != 0 {
+            acks.push(message.msg_id);
+        }
+        match message.service {
+            ServiceBody::RpcResult { req_msg_id, result } => {
+                let outcome = match parse_rpc_error(&result) {
+                    Ok(Some((code, message))) => Err(SessionError::Rpc { code, message }),
+                    Ok(None) => Ok(result),
+                    Err(err) => Err(err.into()),
+                };
+                complete(inner, req_msg_id, outcome);
+            }
+            ServiceBody::Pong { msg_id, .. } => {
+                complete(inner, msg_id, Ok(message.body));
+            }
+            ServiceBody::BadMsgNotification {
+                bad_msg_id,
+                error_code,
+            } => {
+                if (16..=17).contains(&error_code) {
+                    sync_msg_id(message.msg_id, error_code == 16);
+                }
+                complete(
+                    inner,
+                    bad_msg_id,
+                    Err(SessionError::BadMsgNotification(error_code)),
+                );
+            }
+            ServiceBody::BadServerSalt {
+                bad_msg_id,
+                new_server_salt,
+                ..
+            } => {
+                inner.salt.store(new_server_salt, Ordering::Relaxed);
+                inner
+                    .salt_valid_until
+                    .store(unix_time() + 1800, Ordering::Relaxed);
+                complete(inner, bad_msg_id, Err(SessionError::BadServerSalt));
+            }
+            ServiceBody::NewSessionCreated { server_salt } => {
+                inner.salt.store(server_salt, Ordering::Relaxed);
+                inner
+                    .salt_valid_until
+                    .store(unix_time() + 1800, Ordering::Relaxed);
+            }
+            ServiceBody::Other => {
+                if let Ok(updates) = inner.updates.lock() {
+                    if let Some(sender) = updates.as_ref() {
+                        let _ = sender.send(message.body.to_vec());
+                    }
+                }
+            }
+            ServiceBody::FutureSalts { salts } => {
+                store_future_salts(inner, salts);
+            }
+            ServiceBody::MsgsAck => {}
+        }
+    }
+    if !acks.is_empty() {
+        let flush = {
+            let mut pending = inner.pending_acks.lock().await;
+            pending.extend(acks);
+            pending.len() >= 10
+        };
+        if flush {
+            // The flush walks the whole ordered write pipeline; awaiting it
+            // here would stall dispatch of whatever arrives behind it, so it
+            // runs detached. Ack frames need no ordering against anything.
+            let flush_inner = inner.clone();
+            tokio::spawn(async move {
+                flush_acks(&flush_inner).await;
+            });
+        }
+    }
+}
+
 fn transport_failure(err: TransportError) -> SessionError {
     match err {
         TransportError::Closed => SessionError::ConnectionLost,
@@ -557,21 +718,193 @@ fn fail_all(inner: &SessionInner, err: SessionError) {
 }
 
 fn next_seq_no(inner: &SessionInner, content_related: bool) -> i32 {
-    loop {
-        let current = inner.content_related_sent.load(Ordering::Relaxed);
-        let seq = current.saturating_mul(2) + i32::from(content_related);
-        let next = if content_related {
-            current + 1
-        } else {
-            current
-        };
-        if inner
+    // MTProto numbers messages as twice the count of content-related frames
+    // plus one for content frames themselves. The count must advance at
+    // allocation time: advancing it when the frame reaches the wire would
+    // hand the same number to every lane that allocates before the first
+    // write completes. Allocation happens under the pipe lock, so the wire
+    // sequence is monotonic even though parity numbers may repeat across
+    // consecutive non-content frames, which the protocol explicitly allows.
+    if content_related {
+        let allocated = inner.content_related_sent.fetch_add(1, Ordering::Relaxed);
+        allocated.saturating_mul(2) + 1
+    } else {
+        inner
             .content_related_sent
-            .compare_exchange(current, next, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok()
-        {
-            return seq;
+            .load(Ordering::Relaxed)
+            .saturating_mul(2)
+    }
+}
+
+async fn drain_write_pipe(
+    inner: &Arc<SessionInner>,
+    pipe: &mut WritePipe,
+    timeout: Duration,
+) -> Result<(), SessionError> {
+    loop {
+        let ready = matches!(
+            pipe.slots.first_key_value(),
+            Some((_, WriteSlot::Ready { .. }))
+        );
+        if !ready {
+            return Ok(());
         }
+        let (_, slot) = pipe.slots.pop_first().expect("head slot exists");
+        let WriteSlot::Ready { frame, .. } = slot else {
+            unreachable!("head slot checked as ready");
+        };
+        // TCP does not expose how much of an interrupted frame reached the
+        // peer, so a lane with a possibly partial frame can never be reused:
+        // any write failure closes the session.
+        // A stalled peer must not jam the lane forever: bound each frame
+        // write. Timing out means an unknown byte count may have reached the
+        // kernel, so the session is closed exactly as for a write error.
+        let send = if pipe.intermediate {
+            tokio::time::timeout(timeout, pipe.writer.send_preframed(&frame)).await
+        } else {
+            tokio::time::timeout(timeout, pipe.writer.send(&frame[4..])).await
+        };
+        match send {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let session_err = transport_failure(err);
+                mark_closed(inner, session_err);
+                return Err(SessionError::ConnectionLost);
+            }
+            Err(_) => {
+                mark_closed(inner, SessionError::Timeout);
+                return Err(SessionError::ConnectionLost);
+            }
+        }
+    }
+}
+
+/// Remove a never-filled slot (sealing failed) and give the lanes behind it a
+/// chance to drain.
+async fn abort_write_slot(inner: &Arc<SessionInner>, msg_id: i64, timeout: Duration) {
+    let mut pipe = inner.write_pipe.lock().await;
+    pipe.slots.remove(&msg_id);
+    let _ = drain_write_pipe(inner, &mut pipe, timeout).await;
+}
+
+/// Decrements the in-flight send counter when the send future resolves or is
+/// dropped, whichever happens first.
+struct SendCountGuard<'a> {
+    inner: &'a SessionInner,
+}
+
+impl Drop for SendCountGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.active_sends.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_frame_request<F>(
+    inner: &Arc<SessionInner>,
+    write_body: F,
+    body_len_hint: usize,
+    content_related: bool,
+    wait_response: bool,
+    timeout: Duration,
+) -> Result<Option<PendingResult>, SessionError>
+where
+    F: FnOnce(&mut Vec<u8>),
+{
+    if inner.closed.load(Ordering::Relaxed) {
+        return Err(SessionError::Closed);
+    }
+    // The id is allocated while holding the pipe lock: allocation order and
+    // insertion order then coincide exactly, so no lane can ever observe a
+    // later id as the head of the queue while an earlier id is still
+    // unregistered. Without this a descheduled lane could register its older
+    // id only after a newer frame had already drained, violating the wire
+    // order MTProto requires. Lanes encrypt in parallel outside the lock and
+    // whoever holds the head of the queue drains every contiguous ready
+    // frame, which keeps both ordering and pipelining.
+    inner.active_sends.fetch_add(1, Ordering::Relaxed);
+    let _send_guard = SendCountGuard { inner };
+    let salt = current_salt(inner);
+    let session_id = inner.session_id;
+    let auth_key = inner.auth_key;
+    let auth_key_id = inner.auth_key_id;
+    let (msg_id, seq_no, solo) = {
+        let mut pipe = inner.write_pipe.lock().await;
+        if inner.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        // Both counters are taken under the lock so their wire order can
+        // never invert between lanes, whatever the scheduler does.
+        let msg_id = next_msg_id();
+        let seq_no = next_seq_no(inner, content_related);
+        pipe.slots.insert(msg_id, WriteSlot::Pending);
+        // Parallel sealing only pays when other lanes exist to overlap with;
+        // a solo lane would pay the blocking pool round trip for nothing.
+        // Slot occupancy cannot measure that (lanes mid-seal have already
+        // registered and would look absent), so use the live send counter.
+        let solo = inner.active_sends.load(Ordering::Relaxed) <= 1;
+        (msg_id, seq_no, solo)
+    };
+
+    let frame = frame_plaintext(msg_id, seq_no, salt, &session_id, body_len_hint, write_body);
+    let sealed = if frame.len() > 32 * 1024 && !solo {
+        let job = tokio::task::spawn_blocking(move || seal_frame(frame, &auth_key, &auth_key_id));
+        match job.await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(err)) => {
+                abort_write_slot(inner, msg_id, timeout).await;
+                return Err(err.into());
+            }
+            Err(_) => {
+                abort_write_slot(inner, msg_id, timeout).await;
+                return Err(SessionError::CryptoTaskFailed);
+            }
+        }
+    } else {
+        match seal_frame(frame, &auth_key, &auth_key_id) {
+            Ok(frame) => frame,
+            Err(err) => {
+                abort_write_slot(inner, msg_id, timeout).await;
+                return Err(err.into());
+            }
+        }
+    };
+
+    let mut request = OutgoingRequest {
+        inner,
+        pending: None,
+        writing: false,
+    };
+    if inner.closed.load(Ordering::Relaxed) {
+        abort_write_slot(inner, msg_id, timeout).await;
+        return Err(SessionError::Closed);
+    }
+    let receiver = if wait_response {
+        let (sender, receiver) = oneshot::channel();
+        inner.pending.insert(msg_id, sender);
+        request.pending = Some(msg_id);
+        Some(receiver)
+    } else {
+        None
+    };
+
+    request.writing = true;
+    let write_result = {
+        let mut pipe = inner.write_pipe.lock().await;
+        pipe.slots
+            .insert(msg_id, WriteSlot::Ready { frame: sealed });
+        drain_write_pipe(inner, &mut pipe, timeout).await
+    };
+    request.writing = false;
+    write_result?;
+
+    let Some(receiver) = receiver else {
+        return Ok(None);
+    };
+    match tokio::time::timeout(timeout, receiver).await {
+        Ok(Ok(outcome)) => Ok(Some(outcome)),
+        Ok(Err(_)) => Err(SessionError::ConnectionLost),
+        Err(_) => Err(SessionError::Timeout),
     }
 }
 
@@ -582,87 +915,129 @@ async fn send_body(
     wait_response: bool,
     timeout: Duration,
 ) -> Result<Option<PendingResult>, SessionError> {
-    if inner.closed.load(Ordering::Relaxed) {
-        return Err(SessionError::Closed);
-    }
-    // MTProto requires outgoing message ids to reach the server in
-    // monotonically increasing order. Generating the id before competing for
-    // the writer can invert that order when two workers pipeline requests on
-    // one lane; Telegram then silently drops the older message (or answers
-    // MSG_REPEAT). Keep id allocation and the socket write in one critical
-    // section. Encryption remains per-lane, so independent lanes still run in
-    // parallel.
-    let mut writer = inner.writer.lock().await;
-    let msg_id = next_msg_id();
-    let seq_no = next_seq_no(inner, content_related);
-    let salt = current_salt(inner);
-
-    let (sender, receiver) = oneshot::channel();
-    if wait_response {
-        inner.pending.insert(msg_id, sender);
-    }
-
     let body_len = body.len();
-    let body_owned = body;
-    let session_id = inner.session_id;
-    let auth_key = inner.auth_key;
-    let auth_key_id = inner.auth_key_id;
-    let packet = if body_len > 32 * 1024 {
-        tokio::task::spawn_blocking(move || {
-            pack_serialized(
-                msg_id,
-                seq_no,
-                &body_owned,
-                salt,
-                &session_id,
-                &auth_key,
-                &auth_key_id,
-            )
-        })
-        .await
-        .map_err(|_| SessionError::CryptoTaskFailed)??
-    } else {
-        pack_serialized(
-            msg_id,
-            seq_no,
-            &body_owned,
-            salt,
-            &session_id,
-            &auth_key,
-            &auth_key_id,
-        )?
-    };
+    send_frame_request(
+        inner,
+        |out| out.extend_from_slice(&body),
+        body_len,
+        content_related,
+        wait_response,
+        timeout,
+    )
+    .await
+}
 
-    let send_result = tokio::time::timeout(timeout, writer.send(&packet)).await;
-    drop(writer);
-    match send_result {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            if wait_response {
-                inner.pending.remove(&msg_id);
-            }
-            return Err(err.into());
-        }
-        Err(_) => {
-            if wait_response {
-                inner.pending.remove(&msg_id);
-            }
-            return Err(SessionError::Timeout);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mtproto::transport::TcpTransportReader;
+    use tokio::net::TcpStream;
+
+    struct LoopbackFixture {
+        inner: Arc<SessionInner>,
+        _reader: TcpTransportReader,
+        _socket: TcpStream,
+    }
+
+    async fn loopback_fixture() -> LoopbackFixture {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let connect = tokio::spawn(async move {
+            TcpTransport::connect("127.0.0.1", port, TransportMode::Abridged).await
+        });
+        let (socket, _) = listener.accept().await.expect("accept loopback connection");
+        let transport = connect
+            .await
+            .expect("join loopback connect")
+            .expect("connect loopback transport");
+        let (reader, writer) = transport.into_split();
+        let (updates, _) = broadcast::channel(1);
+        let inner = Arc::new(SessionInner {
+            active_sends: AtomicUsize::new(0),
+            auth_key: [7; 256],
+            auth_key_id: [9; 8],
+            session_id: [3; 8],
+            salt: AtomicI64::new(1),
+            content_related_sent: AtomicI32::new(0),
+            closed: AtomicBool::new(false),
+            write_pipe: Mutex::new(WritePipe {
+                writer,
+                slots: std::collections::BTreeMap::new(),
+                intermediate: false,
+            }),
+            pending: DashMap::new(),
+            updates: StdMutex::new(Some(updates)),
+            pending_acks: Mutex::new(Vec::new()),
+            future_salts: StdMutex::new(Vec::new()),
+            salt_valid_until: AtomicI64::new(0),
+            future_salts_requested_at: AtomicI64::new(0),
+            received_msg_ids: StdMutex::new(BTreeSet::new()),
+        });
+        LoopbackFixture {
+            inner,
+            _reader: reader,
+            _socket: socket,
         }
     }
 
-    if !wait_response {
-        return Ok(None);
+    #[test]
+    fn flood_wait_parses_only_strict_known_420_names() {
+        let wait = SessionError::Rpc {
+            code: 420,
+            message: "FLOOD_WAIT_12".into(),
+        };
+        assert_eq!(wait.flood_wait(), Some(Duration::from_secs(12)));
+        let premium = SessionError::Rpc {
+            code: 420,
+            message: "FLOOD_PREMIUM_WAIT_7".into(),
+        };
+        assert_eq!(premium.flood_wait(), Some(Duration::from_secs(7)));
+
+        for message in [
+            "FLOOD_WAIT_",
+            "FLOOD_WAIT_1x",
+            "FLOOD_WAIT_-1",
+            "FLOOD_WAIT_ABC",
+        ] {
+            let error = SessionError::Rpc {
+                code: 420,
+                message: message.into(),
+            };
+            assert_eq!(error.flood_wait(), None, "{message}");
+        }
+        let wrong_code = SessionError::Rpc {
+            code: 400,
+            message: "FLOOD_WAIT_12".into(),
+        };
+        assert_eq!(wrong_code.flood_wait(), None);
     }
-    match tokio::time::timeout(timeout, receiver).await {
-        Ok(Ok(outcome)) => Ok(Some(outcome)),
-        Ok(Err(_)) => {
-            inner.pending.remove(&msg_id);
-            Err(SessionError::ConnectionLost)
-        }
-        Err(_) => {
-            inner.pending.remove(&msg_id);
-            Err(SessionError::Timeout)
-        }
+
+    #[tokio::test]
+    async fn outgoing_guard_drop_handles_write_and_response_phases() {
+        let fixture = loopback_fixture().await;
+        let (sender, _receiver) = oneshot::channel();
+        fixture.inner.pending.insert(41, sender);
+        let request = OutgoingRequest {
+            inner: fixture.inner.as_ref(),
+            pending: Some(41),
+            writing: true,
+        };
+        drop(request);
+        assert!(fixture.inner.pending.is_empty());
+        assert!(fixture.inner.closed.load(Ordering::Relaxed));
+
+        let fixture = loopback_fixture().await;
+        let (sender, _receiver) = oneshot::channel();
+        fixture.inner.pending.insert(42, sender);
+        let request = OutgoingRequest {
+            inner: fixture.inner.as_ref(),
+            pending: Some(42),
+            writing: false,
+        };
+        drop(request);
+        assert!(fixture.inner.pending.is_empty());
+        assert!(!fixture.inner.closed.load(Ordering::Relaxed));
     }
 }

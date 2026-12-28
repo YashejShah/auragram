@@ -54,10 +54,6 @@ fn bigint(bytes: &[u8]) -> BigUint {
     BigUint::from_bytes_be(bytes)
 }
 
-fn bytes(value: &BigUint) -> Vec<u8> {
-    value.to_bytes_be()
-}
-
 /// SRP values are fixed-width 256-byte big-endian in Telegram's protocol
 /// (pyroblack's itob is `i.to_bytes(256, "big")` — k, the M1 inputs and the
 /// transmitted A all use the padded form; minimal-length encoding makes the
@@ -161,47 +157,151 @@ pub fn empty_password_check() -> types::InputCheckPasswordSRP {
 /// `current_algo` must come from the live `account.Password` state — the
 /// group constants (g, p) are per-account. `new_password: None` removes 2FA.
 pub fn build_new_settings(
-    current_algo: Option<&types::PasswordKdfAlgo>,
+    kdf_template: Option<&types::PasswordKdfAlgo>,
     new_password: Option<&str>,
     hint: &str,
 ) -> Result<types::AccountPasswordInputSettings, PasswordError> {
-    use rand::RngCore;
-
     let (new_algo, new_hash) = match new_password {
         Some(password) => {
             let types::PasswordKdfAlgo::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
-                current,
-            ) = current_algo.ok_or(PasswordError::MissingSrpFields)?
+                template,
+            ) = kdf_template.ok_or(PasswordError::MissingSrpFields)?
             else {
                 return Err(PasswordError::UnsupportedAlgorithm);
             };
-            let mut salt1 = vec![0u8; 32];
-            let mut salt2 = vec![0u8; 32];
-            rand::rng().fill_bytes(&mut salt1);
-            rand::rng().fill_bytes(&mut salt2);
-            let algo = types::ctor::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow {
-                salt1: TlBytes(salt1),
-                salt2: TlBytes(salt2),
-                g: current.g,
-                p: current.p.clone(),
-            };
-            let hash = password_hash(&algo, password);
+            // Telegram's SRP specification: append 32 sufficiently random
+            // bytes to the server-provided salt1; salt2 stays unchanged.
+            let mut salt1 = template.salt1.0.clone();
+            let mut extension = [0u8; 32];
+            rand::rng().fill_bytes(&mut extension);
+            salt1.extend_from_slice(&extension);
+            let algo =
+                types::ctor::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow {
+                    salt1: TlBytes(salt1),
+                    salt2: template.salt2.clone(),
+                    g: template.g,
+                    p: template.p.clone(),
+                };
+            // The transmitted hash is v = pow(g, x) mod p padded to 2048
+            // bits, not the raw password hash x.
+            let x = password_hash(&algo, password);
+            let p = bigint(&algo.p.0);
+            let g = BigUint::from(algo.g as u32);
+            let v = g.modpow(&bigint(&x), &p);
             (
                 Some(types::PasswordKdfAlgo::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
                     algo,
                 )),
-                Some(TlBytes(hash.to_vec())),
+                Some(TlBytes(bytes256(&v))),
             )
         }
-        None => (None, None),
+        // Removal: an explicitly present but empty hash, with the unknown
+        // KDF constructor, as Telegram's SRP documentation specifies.
+        None => (
+            Some(types::PasswordKdfAlgo::PasswordKdfAlgoUnknown(
+                types::ctor::PasswordKdfAlgoUnknown {},
+            )),
+            Some(TlBytes(vec![])),
+        ),
     };
-    Ok(types::AccountPasswordInputSettings::AccountPasswordInputSettings(
-        types::ctor::AccountPasswordInputSettings {
-            new_algo: new_algo.map(Box::new),
-            new_password_hash: new_hash,
-            hint: Some(hint.to_string()),
-            email: None,
-            new_secure_settings: None,
-        },
-    ))
+    Ok(
+        types::AccountPasswordInputSettings::AccountPasswordInputSettings(
+            types::ctor::AccountPasswordInputSettings {
+                new_algo: new_algo.map(Box::new),
+                new_password_hash: new_hash,
+                hint: Some(hint.to_string()),
+                email: None,
+                new_secure_settings: None,
+            },
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template_algo() -> types::PasswordKdfAlgo {
+        types::ctor::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow {
+            salt1: TlBytes(vec![7; 4]),
+            salt2: TlBytes(vec![9; 4]),
+            g: 5,
+            // 23 is a small prime, sufficient for modular arithmetic checks.
+            p: TlBytes(vec![23]),
+        }
+        .into()
+    }
+
+    #[test]
+    fn new_password_settings_store_padded_modpow_hash_not_raw_kdf_output() {
+        let settings = build_new_settings(Some(&template_algo()), Some("correct horse"), "hint")
+            .expect("settings");
+        let types::AccountPasswordInputSettings::AccountPasswordInputSettings(value) = settings;
+        let types::PasswordKdfAlgo::PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
+            algo,
+        ) = value.new_algo.as_deref().unwrap()
+        else {
+            panic!("expected modpow KDF algorithm");
+        };
+
+        // salt1 keeps the server prefix and gains exactly 32 random bytes;
+        // salt2 is the server value unchanged.
+        assert!(algo.salt1.0.starts_with(&[7; 4]));
+        assert_eq!(algo.salt1.0.len(), 36);
+        assert_eq!(algo.salt2.0, vec![9; 4]);
+
+        let hash = value.new_password_hash.clone().expect("hash present");
+        assert_eq!(
+            hash.0.len(),
+            256,
+            "the stored verifier is padded to 2048 bits"
+        );
+
+        // The stored value is v = pow(g, x) mod p computed from the output
+        // algorithm, never the raw 32-byte password hash x.
+        let x = password_hash(algo, "correct horse");
+        let p = bigint(&algo.p.0);
+        let g = BigUint::from(algo.g as u32);
+        let expected = g.modpow(&bigint(&x), &p);
+        assert_eq!(bigint(&hash.0), expected);
+        assert_ne!(
+            &hash.0[..32],
+            &x[..],
+            "raw password hash must not be stored"
+        );
+
+        // Two runs use different random salt extensions.
+        let again = build_new_settings(Some(&template_algo()), Some("correct horse"), "hint")
+            .expect("settings");
+        let types::AccountPasswordInputSettings::AccountPasswordInputSettings(other) = again;
+        assert_ne!(value.new_password_hash, other.new_password_hash);
+    }
+
+    #[test]
+    fn removal_settings_use_empty_present_hash_and_unknown_algo() {
+        let settings = build_new_settings(Some(&template_algo()), None, "").expect("settings");
+        let types::AccountPasswordInputSettings::AccountPasswordInputSettings(value) = settings;
+        assert!(matches!(
+            value.new_algo.as_deref(),
+            Some(types::PasswordKdfAlgo::PasswordKdfAlgoUnknown(_))
+        ));
+        assert_eq!(
+            value.new_password_hash.as_ref().map(|hash| hash.0.len()),
+            Some(0)
+        );
+        assert_eq!(value.hint.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn unsupported_or_missing_algorithm_is_rejected() {
+        assert!(matches!(
+            build_new_settings(None, Some("x"), ""),
+            Err(PasswordError::MissingSrpFields)
+        ));
+        let unknown: types::PasswordKdfAlgo = types::ctor::PasswordKdfAlgoUnknown {}.into();
+        assert!(matches!(
+            build_new_settings(Some(&unknown), Some("x"), ""),
+            Err(PasswordError::UnsupportedAlgorithm)
+        ));
+    }
 }

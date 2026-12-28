@@ -18,40 +18,89 @@
 //  You should have received a copy of the GNU Affero General Public License v3.0
 //  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 
-use crate::client::Client;
+use crate::client::{Client, ClientError, expand_short_update};
 pub use crate::filters::UpdateFilter;
-pub use crate::handlers::{BoxedHandlerFuture, UpdateContext, UpdateHandler};
-use crate::tl::generated::types;
-use std::sync::Arc;
+pub use crate::handlers::{BoxedHandlerFuture, HandlerPropagation, UpdateContext, UpdateHandler};
+use crate::handlers::GroupedUpdateHandler;
+use crate::mtproto::SessionError;
+use crate::storage::StoredUpdateState;
+use crate::tl::generated::{functions, types};
+use futures::{StreamExt, stream::FuturesOrdered};
+use std::collections::{BTreeMap, HashMap};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, oneshot};
+use tokio::task::JoinSet;
 
-fn unix_now() -> i32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_secs().min(i32::MAX as u64) as i32)
-        .unwrap_or_default()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvelopeCheckpoint {
+    account: StoredUpdateState,
+    channels: Vec<(i64, i32)>,
 }
 
-fn update_pts(update: &types::Update) -> Option<i32> {
-    match update {
-        // Channel update pts values are scoped to their channel and must not
-        // advance the account-wide recovery checkpoint.
-        types::Update::UpdateNewMessage(value) => Some(value.pts),
-        types::Update::UpdateEditMessage(value) => Some(value.pts),
-        types::Update::UpdateDeleteMessages(value) => Some(value.pts),
+type PendingEnvelope = Pin<Box<dyn Future<Output = Result<EnvelopeCheckpoint, ClientError>> + Send>>;
+type PendingEnvelopes = FuturesOrdered<PendingEnvelope>;
+
+const MAX_GAP_RECOVERY_RETRIES: u8 = 5;
+
+#[derive(Default)]
+struct GapRecoveryBudget {
+    retries: u8,
+}
+
+impl GapRecoveryBudget {
+    fn retry_after_gap(&mut self, source: ClientError) -> Result<Duration, ClientError> {
+        if self.retries >= MAX_GAP_RECOVERY_RETRIES {
+            return Err(ClientError::UpdateRecoveryStalled {
+                attempts: self.retries,
+                source: Box::new(source),
+            });
+        }
+        let delay = Duration::from_millis(250u64 << self.retries);
+        self.retries += 1;
+        Ok(delay)
+    }
+
+    fn checkpoint_progressed(&mut self) {
+        self.retries = 0;
+    }
+
+    fn account_committed(&mut self, before: StoredUpdateState, after: StoredUpdateState) {
+        if after.pts > before.pts || after.qts > before.qts || after.seq > before.seq {
+            self.checkpoint_progressed();
+        }
+    }
+}
+
+fn stored_state_fields(state: &types::UpdatesState) -> StoredUpdateState {
+    let types::UpdatesState::UpdatesState(value) = state;
+    StoredUpdateState {
+        pts: value.pts,
+        qts: value.qts,
+        date: value.date,
+        seq: value.seq,
+    }
+}
+
+fn channel_peer(peer: &types::Peer) -> Option<i64> {
+    match peer {
+        types::Peer::PeerChannel(value) => Some(value.channel_id),
         _ => None,
     }
 }
 
-fn state_fields(state: &types::UpdatesState) -> (i32, i32, i32, i32) {
-    let types::UpdatesState::UpdatesState(value) = state;
-    (value.pts, value.qts, value.date, value.seq)
+fn channel_message_id(message: &types::Message) -> Option<i64> {
+    match message {
+        types::Message::Message(value) => channel_peer(&value.peer_id),
+        types::Message::MessageService(value) => channel_peer(&value.peer_id),
+        types::Message::MessageEmpty(value) => value.peer_id.as_deref().and_then(channel_peer),
+    }
 }
 
 fn message_update(message: types::Message) -> types::Update {
-    let channel = matches!(message, types::Message::Message(ref value) if matches!(*value.peer_id, types::Peer::PeerChannel(_)));
+    let channel = channel_message_id(&message).is_some();
     let message = Box::new(message);
     if channel {
         types::Update::UpdateNewChannelMessage(types::ctor::UpdateNewChannelMessage {
@@ -66,6 +115,440 @@ fn message_update(message: types::Message) -> types::Update {
             pts_count: 0,
         })
     }
+}
+
+fn encrypted_update(message: types::EncryptedMessage) -> types::Update {
+    types::Update::UpdateNewEncryptedMessage(types::ctor::UpdateNewEncryptedMessage {
+        message: Box::new(message),
+        qts: 0,
+    })
+}
+
+fn apply_counter(local: &mut i32, end: i32, count: i32) -> Result<bool, ClientError> {
+    if end < 0 || count < 0 {
+        return Err(ClientError::UpdateGap("negative update counter"));
+    }
+    let expected = i64::from(*local) + i64::from(count);
+    let end = i64::from(end);
+    if expected < end {
+        return Err(ClientError::UpdateGap("missing update counter range"));
+    }
+    if expected > end {
+        return Ok(false);
+    }
+    *local = end as i32;
+    Ok(true)
+}
+
+fn update_pts(update: &types::Update) -> Option<(i32, i32)> {
+    match update {
+        types::Update::UpdateNewMessage(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateEditMessage(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateDeleteMessages(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateReadHistoryInbox(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateReadHistoryOutbox(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateWebPage(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateReadMessagesContents(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateFolderPeers(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdatePinnedMessages(value) => Some((value.pts, value.pts_count)),
+        types::Update::UpdateMessageWidgetData(value) => Some((value.pts, value.pts_count)),
+        _ => None,
+    }
+}
+
+fn update_qts(update: &types::Update) -> Option<i32> {
+    match update {
+        types::Update::UpdateNewEncryptedMessage(value) => Some(value.qts),
+        types::Update::UpdateMessagePollVote(value) => Some(value.qts),
+        types::Update::UpdateChatParticipant(value) => Some(value.qts),
+        types::Update::UpdateChannelParticipant(value) => Some(value.qts),
+        types::Update::UpdateBotStopped(value) => Some(value.qts),
+        types::Update::UpdateBotChatInviteRequester(value) => Some(value.qts),
+        types::Update::UpdateBotChatBoost(value) => Some(value.qts),
+        types::Update::UpdateBotMessageReaction(value) => Some(value.qts),
+        types::Update::UpdateBotMessageReactions(value) => Some(value.qts),
+        types::Update::UpdateBotBusinessConnect(value) => Some(value.qts),
+        types::Update::UpdateBotNewBusinessMessage(value) => Some(value.qts),
+        types::Update::UpdateBotEditBusinessMessage(value) => Some(value.qts),
+        types::Update::UpdateBotDeleteBusinessMessage(value) => Some(value.qts),
+        types::Update::UpdateBotPurchasedPaidMedia(value) => Some(value.qts),
+        types::Update::UpdateManagedBot(value) => Some(value.qts),
+        types::Update::UpdateBotGuestChatQuery(value) => Some(value.qts),
+        types::Update::UpdateBotStarsSubscription(value) => Some(value.qts),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelEvent {
+    Counted { channel_id: i64, pts: i32, count: i32 },
+    CatchUp { channel_id: i64, hint: Option<i32> },
+    Read { channel_id: i64, pts: i32 },
+}
+
+fn channel_event(update: &types::Update) -> Option<ChannelEvent> {
+    match update {
+        types::Update::UpdateNewChannelMessage(value) => {
+            channel_message_id(&value.message).map(|channel_id| ChannelEvent::Counted {
+                channel_id,
+                pts: value.pts,
+                count: value.pts_count,
+            })
+        }
+        types::Update::UpdateEditChannelMessage(value) => {
+            channel_message_id(&value.message).map(|channel_id| ChannelEvent::Counted {
+                channel_id,
+                pts: value.pts,
+                count: value.pts_count,
+            })
+        }
+        types::Update::UpdateDeleteChannelMessages(value) => Some(ChannelEvent::Counted {
+            channel_id: value.channel_id,
+            pts: value.pts,
+            count: value.pts_count,
+        }),
+        types::Update::UpdateChannelWebPage(value) => Some(ChannelEvent::Counted {
+            channel_id: value.channel_id,
+            pts: value.pts,
+            count: value.pts_count,
+        }),
+        types::Update::UpdatePinnedChannelMessages(value) => Some(ChannelEvent::Counted {
+            channel_id: value.channel_id,
+            pts: value.pts,
+            count: value.pts_count,
+        }),
+        types::Update::UpdateChannelTooLong(value) => Some(ChannelEvent::CatchUp {
+            channel_id: value.channel_id,
+            hint: value.pts,
+        }),
+        types::Update::UpdateReadChannelInbox(value) => Some(ChannelEvent::Read {
+            channel_id: value.channel_id,
+            pts: value.pts,
+        }),
+        _ => None,
+    }
+}
+
+fn channel_pts_update(update: &types::Update) -> bool {
+    channel_event(update).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SequenceClass {
+    Unsequenced,
+    Contiguous,
+    Duplicate,
+}
+
+fn classify_sequence(prior: i32, start: i32, end: i32) -> Result<SequenceClass, ClientError> {
+    if start == 0 && end == 0 {
+        return Ok(SequenceClass::Unsequenced);
+    }
+    if start <= 0 || end <= 0 || end < start {
+        return Err(ClientError::UpdateGap("malformed update sequence"));
+    }
+    if start <= prior {
+        return Ok(SequenceClass::Duplicate);
+    }
+    if i64::from(start) > i64::from(prior) + 1 {
+        return Err(ClientError::UpdateGap("missing update sequence"));
+    }
+    Ok(SequenceClass::Contiguous)
+}
+
+fn plan_envelope(
+    envelope: types::Updates,
+    self_id: i64,
+    mut state: StoredUpdateState,
+) -> Result<(Vec<types::Update>, StoredUpdateState), ClientError> {
+    if let types::Updates::UpdateShortSentMessage(value) = envelope {
+        if apply_counter(&mut state.pts, value.pts, value.pts_count)? && value.date != 0 {
+            state.date = state.date.max(value.date);
+        }
+        return Ok((Vec::new(), state));
+    }
+
+    let (input, date, seq_start, seq): (Vec<types::Update>, i32, i32, i32) = match envelope {
+        types::Updates::UpdatesTooLong(_) => {
+            return Err(ClientError::UpdateGap("Telegram sent UpdatesTooLong"));
+        }
+        types::Updates::Updates(value) => {
+            let seq = value.seq;
+            (value.updates, value.date, seq, seq)
+        }
+        types::Updates::UpdatesCombined(value) => {
+            (value.updates, value.date, value.seq_start, value.seq)
+        }
+        types::Updates::UpdateShort(value) => (vec![*value.update], value.date, 0, 0),
+        types::Updates::UpdateShortMessage(value) => {
+            let date = value.date;
+            let update = expand_short_update(types::Updates::UpdateShortMessage(value), self_id);
+            (update.into_iter().collect(), date, 0, 0)
+        }
+        types::Updates::UpdateShortChatMessage(value) => {
+            let date = value.date;
+            let update = expand_short_update(types::Updates::UpdateShortChatMessage(value), self_id);
+            (update.into_iter().collect(), date, 0, 0)
+        }
+        types::Updates::UpdateShortSentMessage(_) => unreachable!(),
+    };
+
+    let sequence = classify_sequence(state.seq, seq_start, seq)?;
+    let duplicate_sequence = sequence == SequenceClass::Duplicate;
+    let mut output = Vec::new();
+    for update in input {
+        let mut include = true;
+        let mut individually_sequenced = false;
+        if let Some((end, count)) = update_pts(&update) {
+            individually_sequenced = true;
+            include = apply_counter(&mut state.pts, end, count)?;
+        } else if let Some(qts) = update_qts(&update) {
+            if qts != 0 {
+                individually_sequenced = true;
+                include = apply_counter(&mut state.qts, qts, 1)?;
+            }
+        }
+        if duplicate_sequence && !individually_sequenced && !channel_pts_update(&update) {
+            include = false;
+        }
+        if include {
+            output.push(update);
+        }
+    }
+    if sequence == SequenceClass::Contiguous {
+        state.seq = seq;
+    }
+    if date != 0 && (!duplicate_sequence || !output.is_empty()) {
+        state.date = state.date.max(date);
+    }
+    Ok((output, state))
+}
+
+fn validate_recovered_state(
+    cursor: StoredUpdateState,
+    next: StoredUpdateState,
+) -> Result<(), ClientError> {
+    if next.pts < cursor.pts
+        || next.qts < cursor.qts
+        || next.date < cursor.date
+        || next.seq < cursor.seq
+    {
+        return Err(ClientError::UpdateRecoveryIncomplete(
+            "updates difference state regressed",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_slice(cursor: StoredUpdateState, next: StoredUpdateState) -> Result<(), ClientError> {
+    validate_recovered_state(cursor, next)?;
+    if (next.pts, next.qts, next.date) == (cursor.pts, cursor.qts, cursor.date) {
+        return Err(ClientError::UpdateRecoveryIncomplete(
+            "updates difference slice did not advance",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_recovered_state(cursor: StoredUpdateState, mut next: StoredUpdateState) -> StoredUpdateState {
+    if next.qts == 0 {
+        next.qts = cursor.qts;
+    }
+    if next.seq == 0 {
+        next.seq = cursor.seq;
+    }
+    next
+}
+
+fn channel_gap(channel_id: i64) -> ClientError {
+    ClientError::ChannelUpdateGap { channel_id }
+}
+
+fn stage_channel_events(
+    input: Vec<types::Update>,
+    mut cursor_for: impl FnMut(i64) -> Result<Option<i32>, ClientError>,
+    mut seed_baseline: impl FnMut(i64, i32) -> Result<(), ClientError>,
+) -> Result<(Vec<types::Update>, Vec<(i64, i32)>), ClientError> {
+    let mut states: BTreeMap<i64, (Option<i32>, Option<i32>)> = BTreeMap::new();
+    let mut output = Vec::new();
+    for update in input {
+        let Some(event) = channel_event(&update) else {
+            output.push(update);
+            continue;
+        };
+        match event {
+            ChannelEvent::Counted { channel_id, pts, count } => {
+                if pts < count || count < 0 {
+                    return Err(ClientError::ChannelRecoveryIncomplete {
+                        channel_id,
+                        reason: "invalid channel update counter",
+                    });
+                }
+                if pts == 0 && count == 0 {
+                    output.push(update);
+                    continue;
+                }
+                if !states.contains_key(&channel_id) {
+                    states.insert(channel_id, (cursor_for(channel_id)?, None));
+                }
+                let (initial, current) = states.get_mut(&channel_id).expect("channel state inserted");
+                if current.is_none() {
+                    *current = *initial;
+                }
+                if current.is_none() {
+                    let baseline = pts - count;
+                    seed_baseline(channel_id, baseline)?;
+                    *initial = Some(baseline);
+                    *current = Some(baseline);
+                }
+                let mut cursor = current.expect("channel cursor initialized");
+                match apply_counter(&mut cursor, pts, count) {
+                    Ok(true) => {
+                        *current = Some(cursor);
+                        output.push(update);
+                    }
+                    Ok(false) => {}
+                    Err(_) => return Err(channel_gap(channel_id)),
+                }
+            }
+            ChannelEvent::CatchUp { channel_id, hint } => {
+                if !states.contains_key(&channel_id) {
+                    states.insert(channel_id, (cursor_for(channel_id)?, None));
+                }
+                let (initial, current) = states.get_mut(&channel_id).expect("channel state inserted");
+                if current.is_none() {
+                    *current = *initial;
+                }
+                match (*current, hint) {
+                    (Some(cursor), Some(hint)) if hint >= 0 && hint <= cursor => {
+                        output.push(update);
+                    }
+                    (None, Some(hint)) if hint >= 0 => {
+                        seed_baseline(channel_id, hint)?;
+                        *initial = Some(hint);
+                        *current = Some(hint);
+                        return Err(channel_gap(channel_id));
+                    }
+                    _ => return Err(channel_gap(channel_id)),
+                }
+            }
+            ChannelEvent::Read { channel_id, pts } => {
+                if !states.contains_key(&channel_id) {
+                    states.insert(channel_id, (cursor_for(channel_id)?, None));
+                }
+                let (initial, current) = states.get_mut(&channel_id).expect("channel state inserted");
+                if current.is_none() {
+                    *current = *initial;
+                }
+                if current.is_some_and(|cursor| cursor < pts) {
+                    return Err(channel_gap(channel_id));
+                }
+                output.push(update);
+            }
+        }
+    }
+    let changes = states
+        .into_iter()
+        .filter_map(|(channel_id, (initial, current))| {
+            if current != initial {
+                current.map(|pts| (channel_id, pts))
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok((output, changes))
+}
+
+fn validate_channel_difference_progress(
+    channel_id: i64,
+    cursor: i32,
+    next: i32,
+    r#final: bool,
+) -> Result<bool, ClientError> {
+    if next < cursor {
+        return Err(ClientError::ChannelRecoveryIncomplete {
+            channel_id,
+            reason: "channel difference state regressed",
+        });
+    }
+    if next == cursor && !r#final {
+        return Err(ClientError::ChannelRecoveryIncomplete {
+            channel_id,
+            reason: "channel difference did not advance",
+        });
+    }
+    Ok(r#final)
+}
+
+fn channel_too_long_pts(channel_id: i64, dialog: &types::Dialog) -> Result<i32, ClientError> {
+    let types::Dialog::Dialog(dialog) = dialog else {
+        return Err(ClientError::ChannelRecoveryIncomplete {
+            channel_id,
+            reason: "channel difference snapshot lacks dialog state",
+        });
+    };
+    let matches = matches!(
+        dialog.peer.as_ref(),
+        types::Peer::PeerChannel(peer) if peer.channel_id == channel_id
+    );
+    if !matches {
+        return Err(ClientError::ChannelRecoveryIncomplete {
+            channel_id,
+            reason: "channel difference snapshot is for another channel",
+        });
+    }
+    dialog.pts.ok_or(ClientError::ChannelRecoveryIncomplete {
+        channel_id,
+        reason: "channel difference snapshot lacks channel pts",
+    })
+}
+
+async fn join_handler_futures(
+    futures: impl IntoIterator<Item = BoxedHandlerFuture>,
+) -> Result<(), ClientError> {
+    let mut tasks = JoinSet::new();
+    for future in futures {
+        tasks.spawn(future);
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.map_err(|_| ClientError::UpdateHandlerFailed)?;
+    }
+    Ok(())
+}
+
+fn queue_pending(
+    pending: &mut PendingEnvelopes,
+    dispatcher: &Arc<Dispatcher>,
+    updates: Vec<types::Update>,
+    next: EnvelopeCheckpoint,
+) {
+    let dispatcher = dispatcher.clone();
+    pending.push_back(Box::pin(async move {
+        dispatcher.dispatch_batch(updates).await?;
+        Ok(next)
+    }));
+}
+
+fn commit_envelope_completed(
+    completed: Option<Result<EnvelopeCheckpoint, ClientError>>,
+    committed: &mut StoredUpdateState,
+    save_account: impl FnOnce(StoredUpdateState) -> Result<(), crate::storage::StorageError>,
+    mut save_channel: impl FnMut(i64, i32) -> Result<(), crate::storage::StorageError>,
+) -> Result<Vec<(i64, i32)>, ClientError> {
+    let next = completed.expect("nonempty pending envelope queue")?;
+    for (channel_id, pts) in &next.channels {
+        save_channel(*channel_id, *pts)?;
+    }
+    if next.account != *committed {
+        save_account(next.account)?;
+        *committed = next.account;
+    }
+    Ok(next.channels)
+}
+
+fn receiver_lag_gap() -> ClientError {
+    ClientError::UpdateGap("update receiver lagged")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,9 +568,128 @@ impl std::fmt::Display for WaitForError {
 
 impl std::error::Error for WaitForError {}
 
+struct ListenerEntry<T> {
+    filter: UpdateFilter,
+    sender: oneshot::Sender<T>,
+}
+
+struct Listeners<T> {
+    entries: Mutex<BTreeMap<usize, ListenerEntry<T>>>,
+}
+
+impl<T> Default for Listeners<T> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+        }
+    }
+}
+
+impl<T> Listeners<T> {
+    fn register(self: &Arc<Self>, id: usize, filter: UpdateFilter) -> Listener<T> {
+        let (sender, receiver) = oneshot::channel();
+        self.entries
+            .lock()
+            .expect("listener registry poisoned")
+            .insert(id, ListenerEntry { filter, sender });
+        Listener {
+            id,
+            registry: Arc::downgrade(self),
+            receiver,
+        }
+    }
+
+    fn deliver(&self, update: &types::Update, mut payload: impl FnMut() -> T) {
+        // Remove matching senders under the lock, then wake listeners after releasing it.
+        let matching = {
+            let mut entries = self.entries.lock().expect("listener registry poisoned");
+            let ids: Vec<_> = entries
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry.filter.matches_update(update).then_some(*id)
+                })
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| entries.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for entry in matching {
+            let _ = entry.sender.send(payload());
+        }
+    }
+}
+
+struct Listener<T> {
+    id: usize,
+    registry: std::sync::Weak<Listeners<T>>,
+    receiver: oneshot::Receiver<T>,
+}
+
+impl<T> Listener<T> {
+    async fn wait(mut self, timeout: Duration) -> Result<T, WaitForError> {
+        match tokio::time::timeout(timeout, &mut self.receiver).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) => Err(WaitForError::Closed),
+            Err(_) => Err(WaitForError::Timeout),
+        }
+    }
+}
+
+impl<T> Drop for Listener<T> {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let removed = registry
+                .entries
+                .lock()
+                .expect("listener registry poisoned")
+                .remove(&self.id);
+            drop(removed);
+        }
+    }
+}
+
+/// An armed one-shot update listener. Dropping it unregisters it immediately.
+#[must_use = "dropping the listener unregisters it"]
+pub struct UpdateListener(Listener<UpdateContext>);
+
+impl UpdateListener {
+    /// Wait for the matching update, including one received before this call.
+    /// The timeout starts when this wait is polled.
+    pub async fn wait(self, timeout: Duration) -> Result<UpdateContext, WaitForError> {
+        self.0.wait(timeout).await
+    }
+}
+
+#[derive(Clone, Default)]
+struct HandlerRegistry {
+    concurrent: Vec<(usize, UpdateFilter, UpdateHandler)>,
+    groups: BTreeMap<i32, Vec<(usize, UpdateFilter, GroupedUpdateHandler)>>,
+}
+
+async fn run_handler_groups<T, F>(
+    groups: BTreeMap<i32, Vec<T>>,
+    mut matching_handler: impl FnMut(T) -> Option<F>,
+) where
+    F: Future<Output = HandlerPropagation>,
+{
+    for handlers in groups.into_values() {
+        for handler in handlers {
+            let Some(future) = matching_handler(handler) else {
+                continue;
+            };
+            match future.await {
+                HandlerPropagation::NextGroup => break,
+                HandlerPropagation::Continue => {}
+                HandlerPropagation::Stop => return,
+            }
+        }
+    }
+}
+
 pub struct Dispatcher {
     client: Arc<Client>,
-    handlers: Arc<RwLock<Vec<(usize, UpdateFilter, UpdateHandler)>>>,
+    handlers: RwLock<HandlerRegistry>,
+    listeners: Arc<Listeners<UpdateContext>>,
     next_handler_id: AtomicUsize,
 }
 
@@ -95,11 +697,14 @@ impl Dispatcher {
     pub fn new(client: Arc<Client>) -> Arc<Self> {
         Arc::new(Self {
             client,
-            handlers: Arc::new(RwLock::new(Vec::new())),
+            handlers: RwLock::new(HandlerRegistry::default()),
+            listeners: Arc::default(),
             next_handler_id: AtomicUsize::new(1),
         })
     }
 
+    /// Register a concurrent handler. These callbacks fan out independently
+    /// and are not subject to ordered group propagation.
     pub async fn on<F, Fut>(&self, filter: UpdateFilter, handler: F) -> usize
     where
         F: Fn(UpdateContext) -> Fut + Send + Sync + 'static,
@@ -107,183 +712,585 @@ impl Dispatcher {
     {
         let handler: UpdateHandler = Arc::new(move |context| Box::pin(handler(context)));
         let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);
-        self.handlers.write().await.push((id, filter, handler));
+        self.handlers
+            .write()
+            .await
+            .concurrent
+            .push((id, filter, handler));
+        id
+    }
+
+    /// Register an ordered handler. Lower-numbered groups run first, with
+    /// registration order within each group. Propagation applies only to these
+    /// ordered handlers, not concurrent callbacks registered with [`Self::on`].
+    pub async fn on_in_group<F, Fut>(&self, group: i32, filter: UpdateFilter, handler: F) -> usize
+    where
+        F: Fn(UpdateContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = HandlerPropagation> + Send + 'static,
+    {
+        let handler: GroupedUpdateHandler = Arc::new(move |context| Box::pin(handler(context)));
+        let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);
+        self.handlers
+            .write()
+            .await
+            .groups
+            .entry(group)
+            .or_default()
+            .push((id, filter, handler));
         id
     }
 
     pub async fn remove_handler(&self, id: usize) -> bool {
         let mut handlers = self.handlers.write().await;
-        let before = handlers.len();
-        handlers.retain(|(handler_id, _, _)| *handler_id != id);
-        handlers.len() != before
+        let before = handlers.concurrent.len();
+        handlers.concurrent.retain(|(handler_id, _, _)| *handler_id != id);
+        if handlers.concurrent.len() != before {
+            return true;
+        }
+        let mut removed = false;
+        handlers.groups.retain(|_, group| {
+            let before = group.len();
+            group.retain(|(handler_id, _, _)| *handler_id != id);
+            removed |= group.len() != before;
+            !group.is_empty()
+        });
+        removed
     }
 
-    /// Register a temporary one-shot listener and return the first matching
-    /// update context. This is the Rust equivalent of pyromod's
-    /// `listen`/`wait_for_message` conversational primitive.
+    /// Arm a one-shot listener immediately, for example before sending a prompt.
+    /// Listeners observe matching updates without stopping other listeners or handlers.
+    pub fn listen(&self, filter: UpdateFilter) -> UpdateListener {
+        let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);
+        UpdateListener(self.listeners.register(id, filter))
+    }
+
+    /// Arm a listener for an incoming message in a chat, using a signed chat ID.
+    /// Add a sender or content constraint with `filter`; use [`UpdateFilter::All`] for none.
+    pub fn listen_for_message(&self, chat_id: i64, filter: UpdateFilter) -> UpdateListener {
+        self.listen(UpdateFilter::And(vec![
+            UpdateFilter::IncomingMessage,
+            UpdateFilter::MessageInChat(chat_id),
+            filter,
+        ]))
+    }
+
+    /// Wait for a matching update. Timing out or cancelling this future
+    /// unregisters the listener. Use [`Self::listen`] to arm it before other work.
     pub async fn wait_for(
         &self,
         filter: UpdateFilter,
         timeout: Duration,
     ) -> Result<UpdateContext, WaitForError> {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let sender = Arc::new(std::sync::Mutex::new(Some(sender)));
-        let handler_id = self
-            .on(filter, move |context| {
-                let sender = sender.clone();
-                async move {
-                    if let Some(sender) = sender.lock().ok().and_then(|mut value| value.take()) {
-                        let _ = sender.send(context);
-                    }
-                }
-            })
-            .await;
-        let result = tokio::time::timeout(timeout, receiver).await;
-        self.remove_handler(handler_id).await;
-        match result {
-            Ok(Ok(context)) => Ok(context),
-            Ok(Err(_)) => Err(WaitForError::Closed),
-            Err(_) => Err(WaitForError::Timeout),
+        self.listen(filter).wait(timeout).await
+    }
+
+    /// Wait for a new incoming message in the chat matching the additional filter.
+    pub async fn wait_for_message(
+        &self,
+        chat_id: i64,
+        filter: UpdateFilter,
+        timeout: Duration,
+    ) -> Result<UpdateContext, WaitForError> {
+        self.listen_for_message(chat_id, filter).wait(timeout).await
+    }
+
+    /// Dispatch one update to the current matching handlers, logging handler
+    /// task failure. This callback-style compatibility API intentionally
+    /// returns `()`; recovery and the live loop use checked dispatch.
+    pub async fn dispatch(&self, update: types::Update) {
+        if let Err(error) = self.dispatch_checked(update).await {
+            tracing::warn!(%error, "update handler dispatch failed");
         }
     }
 
-    pub async fn dispatch(&self, update: types::Update) {
+    fn stage_live_channels(
+        &self,
+        updates: Vec<types::Update>,
+        received_channels: &mut HashMap<i64, i32>,
+    ) -> Result<(Vec<types::Update>, Vec<(i64, i32)>), ClientError> {
+        let (updates, changes) = stage_channel_events(
+            updates,
+            |channel_id| {
+                if let Some(pts) = received_channels.get(&channel_id) {
+                    return Ok(Some(*pts));
+                }
+                Ok(self.client.channel_update_pts(channel_id)?)
+            },
+            |channel_id, pts| {
+                self.client.advance_channel_update_pts(channel_id, pts)?;
+                Ok(())
+            },
+        )?;
+        for (channel_id, pts) in &changes {
+            received_channels.insert(*channel_id, *pts);
+        }
+        Ok((updates, changes))
+    }
+
+    async fn dispatch_checked(&self, update: types::Update) -> Result<(), ClientError> {
         let context = UpdateContext {
             client: self.client.clone(),
             update,
         };
+        self.listeners.deliver(&context.update, || context.clone());
         let handlers = self.handlers.read().await.clone();
-        let mut tasks = Vec::new();
-        for (_, filter, handler) in handlers {
+        let mut futures = Vec::new();
+        for (_, filter, handler) in handlers.concurrent {
             if filter.matches(&context) {
                 let context = context.clone();
-                tasks.push(tokio::spawn(async move { handler(context).await }));
+                let future: BoxedHandlerFuture = Box::pin(async move { handler(context).await });
+                futures.push(future);
             }
         }
-        for task in tasks {
-            let _ = task.await;
+        if !handlers.groups.is_empty() {
+            futures.push(Box::pin(async move {
+                run_handler_groups(handlers.groups, |(_, filter, handler)| {
+                    filter.matches(&context).then(|| handler(context.clone()))
+                })
+                .await;
+            }));
         }
+        join_handler_futures(futures).await
     }
 
-    /// Recover updates missed while the process was offline. Recovery is
-    /// commit-after-dispatch: checkpoints are durable only after recovered
-    /// handlers complete, so a crash can cause at-least-once duplication but
-    /// does not guarantee the absence of update gaps.
-    pub async fn recover_missed_updates(&self) -> Result<(), crate::client::ClientError> {
-        let types::UpdatesState::UpdatesState(current) = self.client.updates_state().await?;
-        let Some(saved) = self.client.load_stored_update_state()? else {
-            self.client
-                .save_stored_update_state(crate::storage::StoredUpdateState {
-                    pts: current.pts,
-                    qts: current.qts,
-                    date: current.date,
-                    seq: current.seq,
-                })?;
-            return Ok(());
-        };
-        if saved.pts >= current.pts {
-            return Ok(());
-        }
-        let mut pts = saved.pts;
-        let mut qts = saved.qts;
-        let mut date = saved.date;
-        for _round in 0..100 {
-            match self
-                .client
-                .updates_difference(pts, qts, date, 10_000)
-                .await?
-            {
-                types::UpdatesDifference::UpdatesDifference(diff) => {
-                    self.client.cache_users(&diff.users);
-                    self.client.cache_chats(&diff.chats);
-                    for message in diff.new_messages {
-                        self.dispatch(message_update(message)).await;
-                    }
-                    for update in diff.other_updates {
-                        self.dispatch(update).await;
-                    }
-                    let (pts, qts, date, seq) = state_fields(&diff.state);
-                    self.client
-                        .save_stored_update_state(crate::storage::StoredUpdateState {
-                            pts,
-                            qts,
-                            date,
-                            seq,
-                        })?;
-                    break;
-                }
-                types::UpdatesDifference::UpdatesDifferenceSlice(diff) => {
-                    self.client.cache_users(&diff.users);
-                    self.client.cache_chats(&diff.chats);
-                    for message in diff.new_messages {
-                        self.dispatch(message_update(message)).await;
-                    }
-                    for update in diff.other_updates {
-                        self.dispatch(update).await;
-                    }
-                    let (next_pts, next_qts, next_date, next_seq) =
-                        state_fields(&diff.intermediate_state);
-                    pts = next_pts;
-                    qts = next_qts;
-                    date = next_date;
-                    self.client
-                        .save_stored_update_state(crate::storage::StoredUpdateState {
-                            pts,
-                            qts,
-                            date,
-                            seq: next_seq,
-                        })?;
-                }
-                types::UpdatesDifference::UpdatesDifferenceTooLong(diff) => {
-                    pts = diff.pts;
-                }
-                types::UpdatesDifference::UpdatesDifferenceEmpty(diff) => {
-                    self.client
-                        .save_stored_update_state(crate::storage::StoredUpdateState {
-                            pts: current.pts,
-                            qts: current.qts,
-                            date: diff.date,
-                            seq: diff.seq,
-                        })?;
-                    break;
-                }
-            }
+    async fn dispatch_batch(&self, updates: Vec<types::Update>) -> Result<(), ClientError> {
+        let mut batch = futures::stream::iter(
+            updates.into_iter().map(|update| self.dispatch_checked(update)),
+        )
+        .buffer_unordered(64);
+        while let Some(result) = batch.next().await {
+            result?;
         }
         Ok(())
     }
 
-    /// Runs the update loop until the client connection or update stream fails.
-    /// The caller owns process-level restart policy; use `run_forever` for an
-    /// automatically resubscribing loop.
-    pub async fn run(self: &Arc<Self>) -> Result<(), crate::client::ClientError> {
-        self.recover_missed_updates().await?;
-        let mut receiver = self.client.subscribe_updates().await?;
-        // Subscribe before asking Telegram to start delivery on this session;
-        // reversing the ordering can drop updates emitted between the two
-        // calls after a reconnect.
-        self.client.enable_updates().await?;
-        loop {
-            let updates = self.client.next_updates(&mut receiver).await?;
-            for update in updates {
-                let pts = update_pts(&update);
-                let dispatcher = self.clone();
-                // Handlers may wait for later updates, so dispatch must not block the loop.
-                // Completion may be out of order; only advance the stored checkpoint.
-                tokio::spawn(async move {
-                    dispatcher.dispatch(update).await;
-                    if let Some(pts) = pts {
-                        if let Err(error) = dispatcher.client.advance_stored_update_pts(pts, unix_now()) {
-                            tracing::warn!(%error, "could not save update checkpoint");
-                        }
+    async fn input_channel_for_recovery(
+        &self,
+        channel_id: i64,
+    ) -> Result<types::InputChannel, ClientError> {
+        if let Some(channel) = self.client.input_channel(channel_id) {
+            return Ok(channel);
+        }
+        self.client.refresh_dialog_peers(100).await?;
+        self.client
+            .input_channel(channel_id)
+            .ok_or(ClientError::UnknownPeer(channel_id))
+    }
+
+    async fn channel_full_baseline(
+        &self,
+        channel_id: i64,
+        channel: types::InputChannel,
+    ) -> Result<i32, ClientError> {
+        let response =
+            crate::methods::channels::get_full_channel(self.client.clone(), channel).await?;
+        let types::MessagesChatFull::MessagesChatFull(full) = response;
+        self.client.cache_users(&full.users);
+        self.client.cache_chats(&full.chats);
+        match full.full_chat.as_ref() {
+            types::ChatFull::ChannelFull(value) if value.id == channel_id && value.pts >= 0 => {
+                Ok(value.pts)
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    async fn recover_channel(
+        &self,
+        channel_id: i64,
+        hint: Option<i32>,
+        budget: &mut GapRecoveryBudget,
+    ) -> Result<i32, ClientError> {
+        let channel = self.input_channel_for_recovery(channel_id).await?;
+        let mut cursor = if let Some(cursor) = self.client.channel_update_pts(channel_id)? {
+            cursor
+        } else {
+            let baseline = match hint {
+                Some(hint) if hint >= 0 => hint,
+                _ => {
+                    self.channel_full_baseline(channel_id, channel.clone())
+                        .await?
+                }
+            };
+            self.client.advance_channel_update_pts(channel_id, baseline)?;
+            baseline
+        };
+        let limit = if self.client.stored().is_bot { 1000 } else { 100 };
+        for _round in 0..100 {
+            let response: types::UpdatesChannelDifference = self
+                .client
+                .invoke(
+                    &functions::UpdatesGetChannelDifference {
+                        force: true,
+                        channel: Box::new(channel.clone()),
+                        filter: Box::new(types::ChannelMessagesFilter::ChannelMessagesFilterEmpty(
+                            types::ctor::ChannelMessagesFilterEmpty {},
+                        )),
+                        pts: cursor,
+                        limit,
+                    },
+                    Duration::from_secs(60),
+                )
+                .await?;
+            match response {
+                types::UpdatesChannelDifference::UpdatesChannelDifference(diff) => {
+                    let finished = validate_channel_difference_progress(
+                        channel_id,
+                        cursor,
+                        diff.pts,
+                        diff.r#final,
+                    )?;
+                    self.client.cache_users(&diff.users);
+                    self.client.cache_chats(&diff.chats);
+                    let mut recovered = Vec::new();
+                    recovered.extend(diff.new_messages.into_iter().map(message_update));
+                    recovered.extend(diff.other_updates);
+                    self.dispatch_batch(recovered).await?;
+                    self.client.advance_channel_update_pts(channel_id, diff.pts)?;
+                    if diff.pts > cursor {
+                        budget.checkpoint_progressed();
                     }
-                });
+                    cursor = diff.pts;
+                    if finished {
+                        return Ok(cursor);
+                    }
+                }
+                types::UpdatesChannelDifference::UpdatesChannelDifferenceEmpty(diff) => {
+                    let finished = validate_channel_difference_progress(
+                        channel_id,
+                        cursor,
+                        diff.pts,
+                        diff.r#final,
+                    )?;
+                    self.client.advance_channel_update_pts(channel_id, diff.pts)?;
+                    if diff.pts > cursor {
+                        budget.checkpoint_progressed();
+                    }
+                    cursor = diff.pts;
+                    if finished {
+                        return Ok(cursor);
+                    }
+                }
+                types::UpdatesChannelDifference::UpdatesChannelDifferenceTooLong(diff) => {
+                    let next = channel_too_long_pts(channel_id, &diff.dialog)?;
+                    let finished = validate_channel_difference_progress(
+                        channel_id,
+                        cursor,
+                        next,
+                        diff.r#final,
+                    )?;
+                    tracing::warn!(
+                        channel_id,
+                        "channel difference retention expired; delivering available snapshot"
+                    );
+                    self.client.cache_users(&diff.users);
+                    self.client.cache_chats(&diff.chats);
+                    let recovered = diff
+                        .messages
+                        .into_iter()
+                        .map(message_update)
+                        .collect::<Vec<_>>();
+                    self.dispatch_batch(recovered).await?;
+                    self.client.advance_channel_update_pts(channel_id, next)?;
+                    if next > cursor {
+                        budget.checkpoint_progressed();
+                    }
+                    cursor = next;
+                    if finished {
+                        return Ok(cursor);
+                    }
+                }
+            }
+        }
+        Err(ClientError::ChannelRecoveryIncomplete {
+            channel_id,
+            reason: "channel difference recovery budget exhausted",
+        })
+    }
+
+    fn stage_one_recovered_channel(
+        &self,
+        update: types::Update,
+    ) -> Result<(Vec<types::Update>, Vec<(i64, i32)>), ClientError> {
+        stage_channel_events(
+            vec![update],
+            |channel_id| Ok(self.client.channel_update_pts(channel_id)?),
+            |channel_id, pts| {
+                self.client.advance_channel_update_pts(channel_id, pts)?;
+                Ok(())
+            },
+        )
+    }
+
+    async fn dispatch_staged_channel(
+        &self,
+        (updates, changes): (Vec<types::Update>, Vec<(i64, i32)>),
+        budget: &mut GapRecoveryBudget,
+    ) -> Result<(), ClientError> {
+        self.dispatch_batch(updates).await?;
+        for (channel_id, pts) in changes {
+            self.client.advance_channel_update_pts(channel_id, pts)?;
+            budget.checkpoint_progressed();
+        }
+        Ok(())
+    }
+
+    async fn dispatch_recovered_channel_item(
+        &self,
+        update: types::Update,
+        budget: &mut GapRecoveryBudget,
+    ) -> Result<(), ClientError> {
+        match self.stage_one_recovered_channel(update.clone()) {
+            Ok(staged) => self.dispatch_staged_channel(staged, budget).await,
+            Err(ClientError::ChannelUpdateGap { channel_id }) => {
+                self.recover_channel(channel_id, None, budget).await?;
+                match self.stage_one_recovered_channel(update) {
+                    Ok(staged) => self.dispatch_staged_channel(staged, budget).await,
+                    Err(ClientError::ChannelUpdateGap { channel_id }) => {
+                        Err(ClientError::ChannelRecoveryIncomplete {
+                            channel_id,
+                            reason: "channel update remains missing after recovery",
+                        })
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Dispatch account-difference updates as bounded ordered prefixes. Ordinary
+    /// updates are batched; each channel-sequenced item is preceded by a checked
+    /// flush of that batch so targeted recovery cannot commit undelivered events.
+    async fn dispatch_recovered(
+        &self,
+        updates: Vec<types::Update>,
+        budget: &mut GapRecoveryBudget,
+    ) -> Result<(), ClientError> {
+        let mut ordinary = Vec::new();
+        for update in updates {
+            match channel_event(&update) {
+                None => ordinary.push(update),
+                Some(ChannelEvent::Counted { pts: 0, count: 0, .. }) => ordinary.push(update),
+                Some(ChannelEvent::CatchUp { channel_id, hint }) => {
+                    self.dispatch_batch(std::mem::take(&mut ordinary)).await?;
+                    self.recover_channel(channel_id, hint, budget).await?;
+                    self.dispatch_batch(vec![update]).await?;
+                }
+                Some(ChannelEvent::Counted { .. } | ChannelEvent::Read { .. }) => {
+                    self.dispatch_batch(std::mem::take(&mut ordinary)).await?;
+                    self.dispatch_recovered_channel_item(update, budget).await?;
+                }
+            }
+        }
+        self.dispatch_batch(ordinary).await
+    }
+
+    /// Recover updates missed while the process was offline. Recovery provides
+    /// at-least-once delivery only for events Telegram can replay: checkpoints
+    /// are durable after recovered handlers finish, so a crash or cancellation
+    /// can repeat a prefix. Channel cursors are recovered independently and
+    /// recovery order is not a total event order. `UpdatesDifferenceTooLong`
+    /// requires an explicit application reset or manual reconciliation; no
+    /// history is skipped automatically. Keep handlers short where possible
+    /// because checkpoints wait for the recovered batch.
+    pub async fn recover_missed_updates(&self) -> Result<(), ClientError> {
+        let _guard = self
+            .client
+            .update_dispatch_lock
+            .try_lock()
+            .map_err(|_| ClientError::UpdateDispatcherBusy)?;
+        let mut budget = GapRecoveryBudget::default();
+        self.recover(&mut budget).await.map(|_| ())
+    }
+
+    async fn recover(
+        &self,
+        budget: &mut GapRecoveryBudget,
+    ) -> Result<StoredUpdateState, ClientError> {
+        let Some(mut cursor) = self.client.load_stored_update_state()? else {
+            let current = self.client.updates_state().await?;
+            let initial = stored_state_fields(&current);
+            self.client.save_stored_update_state(initial)?;
+            return Ok(initial);
+        };
+
+        for _round in 0..100 {
+            match self
+                .client
+                .updates_difference(cursor.pts, cursor.qts, cursor.date, 10_000)
+                .await?
+            {
+                types::UpdatesDifference::UpdatesDifference(diff) => {
+                    let next = normalize_recovered_state(cursor, stored_state_fields(&diff.state));
+                    validate_recovered_state(cursor, next)?;
+                    self.client.cache_users(&diff.users);
+                    self.client.cache_chats(&diff.chats);
+                    let mut recovered = Vec::new();
+                    recovered.extend(diff.new_messages.into_iter().map(message_update));
+                    recovered.extend(diff.new_encrypted_messages.into_iter().map(encrypted_update));
+                    recovered.extend(diff.other_updates);
+                    self.dispatch_recovered(recovered, budget).await?;
+                    self.client.save_stored_update_state(next)?;
+                    budget.account_committed(cursor, next);
+                    return Ok(next);
+                }
+                types::UpdatesDifference::UpdatesDifferenceSlice(diff) => {
+                    let next = normalize_recovered_state(
+                        cursor,
+                        stored_state_fields(&diff.intermediate_state),
+                    );
+                    validate_slice(cursor, next)?;
+                    self.client.cache_users(&diff.users);
+                    self.client.cache_chats(&diff.chats);
+                    let mut recovered = Vec::new();
+                    recovered.extend(diff.new_messages.into_iter().map(message_update));
+                    recovered.extend(diff.new_encrypted_messages.into_iter().map(encrypted_update));
+                    recovered.extend(diff.other_updates);
+                    self.dispatch_recovered(recovered, budget).await?;
+                    self.client.save_stored_update_state(next)?;
+                    budget.account_committed(cursor, next);
+                    cursor = next;
+                }
+                types::UpdatesDifference::UpdatesDifferenceTooLong(_) => {
+                    return Err(ClientError::UpdateRecoveryIncomplete(
+                        "Telegram cannot replay the full difference",
+                    ));
+                }
+                types::UpdatesDifference::UpdatesDifferenceEmpty(diff) => {
+                    let next = StoredUpdateState {
+                        pts: cursor.pts,
+                        qts: cursor.qts,
+                        date: cursor.date.max(diff.date),
+                        seq: cursor.seq.max(diff.seq),
+                    };
+                    if next != cursor {
+                        self.client.save_stored_update_state(next)?;
+                        budget.account_committed(cursor, next);
+                    }
+                    return Ok(next);
+                }
+            }
+        }
+        Err(ClientError::UpdateRecoveryIncomplete(
+            "updates difference recovery budget exhausted",
+        ))
+    }
+
+    /// Runs the update loop until the client connection or update stream
+    /// fails. Live checkpoints are committed only in envelope completion order
+    /// after handlers finish. Delivery is therefore at-least-once across
+    /// crashes or recovery, not exactly-once. Channel continuity is tracked
+    /// independently, so there is no total order across channels. Avoid
+    /// long-running handler work where possible because it
+    /// delays the ordered checkpoint prefix; a handler panic in a `panic=abort`
+    /// build still aborts the process. Consecutive gaps are retried at most
+    /// five times without account PTS/QTS/seq or channel PTS progress, with
+    /// delays from 250 ms to 4 s; date-only movement does not count.
+    pub async fn run(self: &Arc<Self>) -> Result<(), ClientError> {
+        let _guard = self
+            .client
+            .update_dispatch_lock
+            .try_lock()
+            .map_err(|_| ClientError::UpdateDispatcherBusy)?;
+        let mut channel_recovery = None;
+        let mut budget = GapRecoveryBudget::default();
+        loop {
+            match self.run_live(channel_recovery.take(), &mut budget).await {
+                Err(error @ ClientError::ChannelUpdateGap { channel_id }) => {
+                    let delay = budget.retry_after_gap(error)?;
+                    tracing::warn!(channel_id, "reconciling Telegram channel updates");
+                    tokio::time::sleep(delay).await;
+                    channel_recovery = Some(channel_id);
+                }
+                Err(error @ ClientError::UpdateGap(reason)) => {
+                    let delay = budget.retry_after_gap(error)?;
+                    tracing::warn!(reason, "reconciling Telegram updates");
+                    tokio::time::sleep(delay).await;
+                }
+                result => return result,
             }
         }
     }
 
+    async fn run_live(
+        self: &Arc<Self>,
+        recover_channel: Option<i64>,
+        budget: &mut GapRecoveryBudget,
+    ) -> Result<(), ClientError> {
+        let mut receiver = self.client.subscribe_updates().await?;
+        self.client.enable_updates().await?;
+        if let Some(channel_id) = recover_channel {
+            self.recover_channel(channel_id, None, budget).await?;
+        }
+        let mut committed = self.recover(budget).await?;
+        let mut received = committed;
+        let mut received_channels = HashMap::new();
+        let mut pending = PendingEnvelopes::new();
+        loop {
+            tokio::select! {
+                completed = pending.next(), if !pending.is_empty() => {
+                    let account_client = self.client.clone();
+                    let channel_client = self.client.clone();
+                    let before = committed;
+                    let finished_channels = commit_envelope_completed(
+                        completed,
+                        &mut committed,
+                        |state| account_client.save_stored_update_state(state),
+                        |channel_id, pts| channel_client.advance_channel_update_pts(channel_id, pts),
+                    )?;
+                    budget.account_committed(before, committed);
+                    if !finished_channels.is_empty() {
+                        budget.checkpoint_progressed();
+                    }
+                    for (channel_id, pts) in finished_channels {
+                        if received_channels.get(&channel_id) == Some(&pts) {
+                            received_channels.remove(&channel_id);
+                        }
+                    }
+                }
+                body = receiver.recv(), if pending.len() < 256 => {
+                    match body {
+                        Ok(body) => {
+                            let envelope = self.client.decode_update_envelope(&body)?;
+                            let (updates, account_next) = plan_envelope(
+                                envelope,
+                                self.client.stored().user_id as i64,
+                                received,
+                            )?;
+                            let (updates, channels) =
+                                self.stage_live_channels(updates, &mut received_channels)?;
+                            let next = EnvelopeCheckpoint {
+                                account: account_next,
+                                channels,
+                            };
+                            if !updates.is_empty() || next.account != received || !next.channels.is_empty() {
+                                received = next.account;
+                                queue_pending(&mut pending, self, updates, next);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            return Err(receiver_lag_gap());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return Err(ClientError::Session(SessionError::Closed));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resubscribe after transient dispatcher failures. `UpdateRecoveryStalled`
+    /// is terminal for this loop and is logged at error level instead of
+    /// starting another unbounded recovery cycle.
     pub async fn run_forever(self: &Arc<Self>) {
         loop {
             if let Err(err) = self.run().await {
+                if matches!(err, ClientError::UpdateRecoveryStalled { .. }) {
+                    tracing::error!(error = %err, "auragram dispatcher update recovery stalled");
+                    break;
+                }
                 tracing::warn!(error = %err, "auragram dispatcher interrupted; resubscribing");
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -336,6 +1343,193 @@ mod tests {
 
     fn boxed_message(update: &types::Update) -> Box<types::Message> {
         Box::new(types::Message::Message(message_from(update)))
+    }
+
+    fn state(pts: i32, qts: i32, date: i32, seq: i32) -> StoredUpdateState {
+        StoredUpdateState { pts, qts, date, seq }
+    }
+
+    fn account_update(pts: i32, pts_count: i32) -> types::Update {
+        let types::Update::UpdateNewMessage(mut update) = private_update(false) else {
+            panic!("fixture is not an account message update");
+        };
+        update.pts = pts;
+        update.pts_count = pts_count;
+        types::Update::UpdateNewMessage(update)
+    }
+
+    fn channel_pts_fixture() -> types::Update {
+        let mut message = message_from(&private_update(false));
+        message.peer_id = Box::new(types::ctor::PeerChannel { channel_id: 900 }.into());
+        types::Update::UpdateNewChannelMessage(types::ctor::UpdateNewChannelMessage {
+            message: Box::new(types::Message::Message(message)),
+            pts: 77,
+            pts_count: 1,
+        })
+    }
+
+
+    fn delete_channel_update(channel_id: i64, pts: i32, count: i32) -> types::Update {
+        types::Update::UpdateDeleteChannelMessages(types::ctor::UpdateDeleteChannelMessages {
+            channel_id,
+            messages: vec![1],
+            pts,
+            pts_count: count,
+        })
+    }
+
+    fn read_channel_update(channel_id: i64, pts: i32) -> types::Update {
+        types::Update::UpdateReadChannelInbox(types::ctor::UpdateReadChannelInbox {
+            folder_id: None,
+            channel_id,
+            max_id: 10,
+            still_unread_count: 0,
+            pts,
+        })
+    }
+
+    fn too_long_update(channel_id: i64, pts: Option<i32>) -> types::Update {
+        types::Update::UpdateChannelTooLong(types::ctor::UpdateChannelTooLong {
+            channel_id,
+            pts,
+            last_msg_id: None,
+            last_msg_date: None,
+        })
+    }
+
+
+    fn dialog_fixture(channel_id: i64, pts: Option<i32>) -> types::Dialog {
+        types::Dialog::Dialog(types::ctor::Dialog {
+            pinned: false,
+            unread_mark: false,
+            view_forum_as_messages: false,
+            peer: Box::new(types::ctor::PeerChannel { channel_id }.into()),
+            top_message: 0,
+            read_inbox_max_id: 0,
+            read_outbox_max_id: 0,
+            unread_count: 0,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 0,
+            notify_settings: Box::new(types::PeerNotifySettings::PeerNotifySettings(
+                types::ctor::PeerNotifySettings {
+                    show_previews: None,
+                    silent: None,
+                    mute_until: None,
+                    ios_sound: None,
+                    android_sound: None,
+                    other_sound: None,
+                    stories_muted: None,
+                    stories_hide_sender: None,
+                    stories_ios_sound: None,
+                    stories_android_sound: None,
+                    stories_other_sound: None,
+                },
+            )),
+            pts,
+            draft: None,
+            folder_id: None,
+            ttl_period: None,
+        })
+    }
+
+    fn managed_bot(qts: i32) -> types::Update {
+        types::Update::UpdateManagedBot(types::ctor::UpdateManagedBot {
+            user_id: CORRESPONDENT,
+            bot_id: 999,
+            qts,
+        })
+    }
+
+    fn checkpoint(account: StoredUpdateState) -> EnvelopeCheckpoint {
+        EnvelopeCheckpoint {
+            account,
+            channels: Vec::new(),
+        }
+    }
+
+    fn full_envelope(updates: Vec<types::Update>, seq: i32, date: i32) -> types::Updates {
+        types::Updates::Updates(types::ctor::Updates {
+            updates,
+            users: Vec::new(),
+            chats: Vec::new(),
+            date,
+            seq,
+        })
+    }
+
+    fn short_envelope(update: types::Update, date: i32) -> types::Updates {
+        types::Updates::UpdateShort(types::ctor::UpdateShort {
+            update: Box::new(update),
+            date,
+        })
+    }
+
+
+    #[tokio::test]
+    async fn listeners_capture_one_matching_update_before_wait_and_do_not_consume_it() {
+        let registry = Arc::new(Listeners::default());
+        let filter = UpdateFilter::And(vec![
+            UpdateFilter::IncomingMessage,
+            UpdateFilter::MessageInChat(CORRESPONDENT),
+        ]);
+        let first = registry.register(1, filter.clone());
+        let second = registry.register(2, filter);
+        registry.deliver(&private_update(true), || panic!("outgoing message matched"));
+        registry.deliver(&channel_pts_fixture(), || panic!("different chat matched"));
+        registry.deliver(&private_update(false), || 42);
+        registry.deliver(&private_update(false), || panic!("listener fired twice"));
+        assert_eq!(first.wait(Duration::ZERO).await.unwrap(), 42);
+        assert_eq!(second.wait(Duration::ZERO).await.unwrap(), 42);
+    }
+
+    #[test]
+    fn message_in_chat_respects_peer_kind_and_rejects_invalid_peer_ids() {
+        let mut update = channel_pts_fixture();
+        let types::Update::UpdateNewChannelMessage(inner) = &mut update else {
+            unreachable!("channel fixture");
+        };
+        let types::Message::Message(message) = inner.message.as_mut() else {
+            unreachable!("message fixture");
+        };
+        message.peer_id = Box::new(types::ctor::PeerChannel { channel_id: i64::MAX }.into());
+        assert!(!UpdateFilter::MessageInChat(i64::MIN).matches_update(&update));
+
+        let update = channel_pts_fixture();
+        let signed = crate::model::signed_channel_id(900);
+        assert!(UpdateFilter::MessageInChat(signed).matches_update(&update));
+        assert!(!UpdateFilter::MessageInChat(900).matches_update(&update));
+        assert!(!UpdateFilter::MessageInChat(-900).matches_update(&update));
+    }
+
+    #[tokio::test]
+    async fn listeners_unregister_on_drop_timeout_or_wait_cancellation() {
+        use futures::FutureExt;
+        let registry = Arc::new(Listeners::<()>::default());
+        drop(registry.register(1, UpdateFilter::All));
+        assert!(registry.entries.lock().unwrap().is_empty());
+        let listener = registry.register(2, UpdateFilter::All);
+        assert_eq!(
+            listener.wait(Duration::ZERO).await,
+            Err(WaitForError::Timeout)
+        );
+        assert!(registry.entries.lock().unwrap().is_empty());
+        let listener = registry.register(3, UpdateFilter::All);
+        let mut waiting = Box::pin(listener.wait(Duration::from_secs(60)));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(waiting);
+        assert!(registry.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn listener_does_not_keep_dispatcher_registry_alive() {
+        let registry = Arc::new(Listeners::<()>::default());
+        let listener = registry.register(1, UpdateFilter::All);
+        drop(registry);
+        assert_eq!(
+            listener.wait(Duration::ZERO).await,
+            Err(WaitForError::Closed)
+        );
     }
 
     #[test]
@@ -448,4 +1642,514 @@ mod tests {
         assert!(filter.matches_update(&update));
         assert!(!UpdateFilter::Not(Box::new(UpdateFilter::ManagedBot)).matches_update(&update));
     }
+    #[test]
+    fn gap_budget_backs_off_then_boxes_latest_gap() {
+        let mut budget = GapRecoveryBudget::default();
+        for (round, expected_ms) in [250, 500, 1000, 2000, 4000].into_iter().enumerate() {
+            let source = if round % 2 == 0 {
+                ClientError::UpdateGap("account gap")
+            } else {
+                ClientError::ChannelUpdateGap { channel_id: 77 }
+            };
+            assert_eq!(
+                budget.retry_after_gap(source).expect("retry delay"),
+                Duration::from_millis(expected_ms)
+            );
+        }
+
+        let error = budget
+            .retry_after_gap(ClientError::UpdateGap("latest account gap"))
+            .expect_err("sixth consecutive gap must stall");
+        let ClientError::UpdateRecoveryStalled { attempts, source } = error else {
+            panic!("sixth consecutive gap must produce UpdateRecoveryStalled");
+        };
+        assert_eq!(attempts, MAX_GAP_RECOVERY_RETRIES);
+        assert!(matches!(*source, ClientError::UpdateGap("latest account gap")));
+    }
+
+    #[test]
+    fn gap_budget_ignores_date_only_and_resets_on_checkpoint_progress() {
+        let before = state(10, 20, 30, 40);
+        let mut budget = GapRecoveryBudget {
+            retries: 3,
+        };
+        budget.account_committed(before, state(10, 20, 31, 40));
+        assert_eq!(budget.retries, 3, "date-only progress must not reset");
+
+        for next in [
+            state(11, 20, 30, 40),
+            state(10, 21, 30, 40),
+            state(10, 20, 30, 41),
+        ] {
+            budget.retries = 3;
+            budget.account_committed(before, next);
+            assert_eq!(budget.retries, 0);
+        }
+
+        budget.retries = 3;
+        budget.checkpoint_progressed();
+        assert_eq!(budget.retries, 0, "channel progress must reset");
+    }
+
+    #[test]
+    fn planner_accepts_contiguous_and_rejects_missing_or_duplicate_pts() {
+        let initial = state(10, 0, 0, 0);
+        let (updates, next) = plan_envelope(
+            short_envelope(account_update(12, 2), 30),
+            SELF_ID,
+            initial,
+        )
+        .expect("contiguous pts range");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(next.pts, 12);
+        assert_eq!(next.date, 30);
+
+        let gap = plan_envelope(
+            short_envelope(account_update(13, 2), 31),
+            SELF_ID,
+            initial,
+        );
+        assert!(matches!(gap, Err(ClientError::UpdateGap(_))));
+
+        let (updates, next) = plan_envelope(
+            short_envelope(account_update(12, 2), 32),
+            SELF_ID,
+            state(12, 0, 0, 0),
+        )
+        .expect("overlapping pts range is a duplicate, not a fatal gap");
+        assert!(updates.is_empty());
+        assert_eq!(next.pts, 12);
+    }
+
+    #[test]
+    fn planner_keeps_channel_pts_out_of_account_cursor() {
+        let (updates, next) = plan_envelope(
+            short_envelope(channel_pts_fixture(), 40),
+            SELF_ID,
+            state(10, 0, 0, 0),
+        )
+        .expect("channel pts is independently scoped");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(next.pts, 10);
+        assert_eq!(next.date, 40);
+    }
+
+    #[test]
+    fn planner_tracks_qts_and_seq_only_envelopes() {
+        let (updates, next) = plan_envelope(
+            short_envelope(managed_bot(1), 50),
+            SELF_ID,
+            state(0, 0, 0, 0),
+        )
+        .expect("contiguous qts");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(next.qts, 1);
+        assert!(matches!(
+            plan_envelope(short_envelope(managed_bot(3), 51), SELF_ID, state(0, 1, 50, 0)),
+            Err(ClientError::UpdateGap(_))
+        ));
+
+        let (updates, next) = plan_envelope(full_envelope(Vec::new(), 1, 60), SELF_ID, state(0, 1, 50, 0))
+            .expect("seq-only envelope");
+        assert!(updates.is_empty());
+        assert_eq!(next.seq, 1);
+        assert_eq!(next.date, 60);
+    }
+
+    #[test]
+    fn duplicate_sequence_suppresses_plain_updates_but_not_new_counters_or_channel_pts() {
+        let initial = state(10, 0, 0, 1);
+        let envelope = full_envelope(
+            vec![
+                types::Update::UpdateConfig(types::ctor::UpdateConfig {}),
+                channel_pts_fixture(),
+                account_update(12, 2),
+            ],
+            1,
+            70,
+        );
+        let (updates, next) = plan_envelope(envelope, SELF_ID, initial).expect("duplicate seq remains usable");
+        assert_eq!(updates.len(), 2);
+        assert!(matches!(updates[0], types::Update::UpdateNewChannelMessage(_)));
+        assert!(matches!(updates[1], types::Update::UpdateNewMessage(_)));
+        assert_eq!(next.pts, 12);
+        assert_eq!(next.seq, 1);
+    }
+
+    #[test]
+    fn planner_rejects_too_long_and_missing_pts_before_any_dispatch() {
+        let initial = state(10, 0, 0, 0);
+        assert!(matches!(
+            plan_envelope(
+                types::Updates::UpdatesTooLong(types::ctor::UpdatesTooLong {}),
+                SELF_ID,
+                initial,
+            ),
+            Err(ClientError::UpdateGap("Telegram sent UpdatesTooLong"))
+        ));
+
+        let missing = plan_envelope(
+            short_envelope(account_update(13, 2), 80),
+            SELF_ID,
+            initial,
+        );
+        assert!(matches!(missing, Err(ClientError::UpdateGap(_))));
+        assert!(matches!(receiver_lag_gap(), ClientError::UpdateGap("update receiver lagged")));
+    }
+
+    #[test]
+    fn slice_validation_rejects_unchanged_seq_only_and_accepts_qts_progress() {
+        let cursor = state(10, 20, 30, 40);
+        assert!(matches!(
+            validate_slice(cursor, state(10, 20, 30, 41)),
+            Err(ClientError::UpdateRecoveryIncomplete(_))
+        ));
+        assert!(matches!(
+            validate_slice(cursor, state(9, 20, 30, 40)),
+            Err(ClientError::UpdateRecoveryIncomplete(
+                "updates difference state regressed"
+            ))
+        ));
+        validate_slice(cursor, state(10, 21, 30, 40)).expect("qts-only progress advances the RPC cursor");
+    }
+
+    #[tokio::test]
+    async fn out_of_order_completion_cannot_commit_later_checkpoint() {
+        use futures::FutureExt;
+
+        let committed_state = state(1, 0, 0, 0);
+        let first_state = state(2, 0, 0, 0);
+        let second_state = state(3, 0, 0, 0);
+        let mut committed = committed_state;
+        let mut saved = Vec::new();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let mut pending = PendingEnvelopes::new();
+        pending.push_back(Box::pin(async move {
+            first_rx.await.expect("first completion");
+            Ok(checkpoint(first_state))
+        }));
+        pending.push_back(Box::pin(async move {
+            second_rx.await.expect("second completion");
+            Ok(checkpoint(second_state))
+        }));
+
+        second_tx.send(()).expect("complete later envelope");
+        assert!(pending.next().now_or_never().is_none());
+        first_tx.send(()).expect("complete earlier envelope");
+
+        let first = pending.next().await;
+        commit_envelope_completed(
+            first,
+            &mut committed,
+            |next| {
+                saved.push(next);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .expect("commit first prefix");
+        assert_eq!(saved, vec![first_state]);
+        assert_eq!(committed, first_state);
+
+        let second = pending.next().await;
+        commit_envelope_completed(
+            second,
+            &mut committed,
+            |next| {
+                saved.push(next);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .expect("commit second prefix");
+        assert_eq!(saved, vec![first_state, second_state]);
+        assert_eq!(committed, second_state);
+    }
+
+    #[tokio::test]
+    async fn handler_groups_respect_priority_matching_and_propagation() {
+        use HandlerPropagation::{Continue, NextGroup, Stop};
+        let groups = BTreeMap::from([
+            (10, vec![("later group", Some(NextGroup))]),
+            (
+                -5,
+                vec![
+                    ("not matched", None),
+                    ("first", Some(Continue)),
+                    ("second", Some(NextGroup)),
+                    ("skipped peer", Some(Continue)),
+                ],
+            ),
+            (
+                0,
+                vec![("stop", Some(Stop)), ("skipped after stop", Some(NextGroup))],
+            ),
+        ]);
+        let mut seen = Vec::new();
+        run_handler_groups(groups, |(label, result)| {
+            result.map(|result| {
+                seen.push(label);
+                std::future::ready(result)
+            })
+        })
+        .await;
+        assert_eq!(seen, ["first", "second", "stop"]);
+    }
+
+    #[tokio::test]
+    async fn grouped_handler_factory_panic_is_error_and_no_checkpoint_is_written() {
+        let groups = BTreeMap::from([(0, vec![()])]);
+        let grouped: BoxedHandlerFuture = Box::pin(async move {
+            run_handler_groups(groups, |_| -> Option<std::future::Ready<HandlerPropagation>> {
+                panic!("controlled grouped handler construction panic");
+            })
+            .await;
+        });
+        let result = join_handler_futures(vec![grouped]).await;
+        assert!(matches!(result, Err(ClientError::UpdateHandlerFailed)));
+    }
+
+    #[tokio::test]
+    async fn handler_panic_is_error_and_no_checkpoint_is_written() {
+        let panic_future: BoxedHandlerFuture = Box::pin(async {
+            panic!("controlled handler panic");
+        });
+        let result = join_handler_futures(vec![panic_future]).await;
+        assert!(matches!(result, Err(ClientError::UpdateHandlerFailed)));
+    }
+
+
+    #[test]
+    fn channel_event_classifies_counted_catchup_and_read_updates() {
+        assert_eq!(
+            channel_event(&delete_channel_update(7, 12, 2)),
+            Some(ChannelEvent::Counted { channel_id: 7, pts: 12, count: 2 })
+        );
+        assert_eq!(
+            channel_event(&too_long_update(8, None)),
+            Some(ChannelEvent::CatchUp { channel_id: 8, hint: None })
+        );
+        assert_eq!(
+            channel_event(&read_channel_update(9, 14)),
+            Some(ChannelEvent::Read { channel_id: 9, pts: 14 })
+        );
+    }
+
+    #[test]
+    fn channel_staging_seeds_first_baseline_and_tracks_channels_independently() {
+        let mut seeds = Vec::new();
+        let (updates, changes) = stage_channel_events(
+            vec![
+                delete_channel_update(7, 5, 1),
+                delete_channel_update(7, 6, 1),
+                delete_channel_update(8, 11, 1),
+            ],
+            |_| Ok(None),
+            |channel_id, pts| {
+                seeds.push((channel_id, pts));
+                Ok(())
+            },
+        )
+        .expect("first observed channel cursors seed baselines");
+        assert_eq!(updates.len(), 3);
+        assert_eq!(seeds, vec![(7, 4), (8, 10)]);
+        assert_eq!(changes, vec![(7, 6), (8, 11)]);
+    }
+
+    #[test]
+    fn channel_staging_deduplicates_and_rejects_gaps() {
+        let (updates, changes) = stage_channel_events(
+            vec![delete_channel_update(7, 5, 1)],
+            |_| Ok(Some(5)),
+            |_, _| Ok(()),
+        )
+        .expect("overlapping channel update is a duplicate");
+        assert!(updates.is_empty());
+        assert!(changes.is_empty());
+
+        let gap = stage_channel_events(
+            vec![delete_channel_update(7, 7, 2)],
+            |_| Ok(Some(4)),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(gap, Err(ClientError::ChannelUpdateGap { channel_id: 7 })));
+    }
+
+    #[test]
+    fn channel_staging_read_and_catchup_rules() {
+        let (updates, _) = stage_channel_events(
+            vec![read_channel_update(7, 9)],
+            |_| Ok(None),
+            |_, _| Ok(()),
+        )
+        .expect("read without a cursor does not initialize the channel");
+        assert_eq!(updates.len(), 1);
+
+        let read_gap = stage_channel_events(
+            vec![read_channel_update(7, 9)],
+            |_| Ok(Some(8)),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(read_gap, Err(ClientError::ChannelUpdateGap { channel_id: 7 })));
+
+        let (updates, _) = stage_channel_events(
+            vec![too_long_update(7, Some(8))],
+            |_| Ok(Some(8)),
+            |_, _| Ok(()),
+        )
+        .expect("already reconciled catch-up marker passes through");
+        assert_eq!(updates.len(), 1);
+
+        let mut seeds = Vec::new();
+        let unknown = stage_channel_events(
+            vec![too_long_update(7, Some(8))],
+            |_| Ok(None),
+            |channel_id, pts| {
+                seeds.push((channel_id, pts));
+                Ok(())
+            },
+        );
+        assert!(matches!(unknown, Err(ClientError::ChannelUpdateGap { channel_id: 7 })));
+        assert_eq!(seeds, vec![(7, 8)]);
+    }
+
+
+
+    #[test]
+    fn channel_difference_progress_rejects_regression_and_nonfinal_stall() {
+        assert!(matches!(
+            validate_channel_difference_progress(7, 10, 9, true),
+            Err(ClientError::ChannelRecoveryIncomplete {
+                channel_id: 7,
+                reason: "channel difference state regressed"
+            })
+        ));
+        assert!(matches!(
+            validate_channel_difference_progress(7, 10, 10, false),
+            Err(ClientError::ChannelRecoveryIncomplete {
+                channel_id: 7,
+                reason: "channel difference did not advance"
+            })
+        ));
+        assert!(validate_channel_difference_progress(7, 10, 10, true).unwrap());
+        assert!(validate_channel_difference_progress(7, 10, 11, true).unwrap());
+    }
+
+    #[test]
+    fn stale_duplicate_sequence_without_accepted_updates_does_not_move_date() {
+        let initial = state(10, 0, 0, 1);
+        let (_, next) = plan_envelope(
+            full_envelope(vec![types::Update::UpdateConfig(types::ctor::UpdateConfig {})], 1, 90),
+            SELF_ID,
+            initial,
+        )
+        .expect("plain duplicate envelope is suppressed");
+        assert_eq!(next.date, initial.date);
+    }
+
+    #[test]
+    fn channel_checkpoint_commits_channel_cursor_before_account_cursor() {
+        use std::sync::{Arc, Mutex};
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let channel_order = order.clone();
+        let account_order = order.clone();
+        let mut committed = state(1, 0, 0, 0);
+        let checkpoint = EnvelopeCheckpoint {
+            account: state(2, 0, 0, 0),
+            channels: vec![(7, 9)],
+        };
+        let channels = commit_envelope_completed(
+            Some(Ok(checkpoint)),
+            &mut committed,
+            |next| {
+                assert_eq!(next, state(2, 0, 0, 0));
+                account_order.lock().unwrap().push("account");
+                Ok(())
+            },
+            |channel_id, pts| {
+                assert_eq!((channel_id, pts), (7, 9));
+                channel_order.lock().unwrap().push("channel");
+                Ok(())
+            },
+        )
+        .expect("checkpoint commits");
+        assert_eq!(channels, vec![(7, 9)]);
+        assert_eq!(*order.lock().unwrap(), vec!["channel", "account"]);
+    }
+
+    #[tokio::test]
+    async fn failed_earlier_envelope_blocks_later_channel_checkpoint() {
+        use futures::FutureExt;
+        let mut committed = state(1, 0, 0, 0);
+        let mut channel_saves = Vec::new();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let mut pending = PendingEnvelopes::new();
+        pending.push_back(Box::pin(async move {
+            first_rx.await.expect("first completion");
+            Err(ClientError::UpdateHandlerFailed)
+        }));
+        pending.push_back(Box::pin(async move {
+            second_rx.await.expect("second completion");
+            Ok(EnvelopeCheckpoint {
+                account: state(2, 0, 0, 0),
+                channels: vec![(7, 9)],
+            })
+        }));
+
+        second_tx.send(()).expect("complete later envelope");
+        assert!(pending.next().now_or_never().is_none());
+        first_tx.send(()).expect("complete earlier failed envelope");
+        let first = pending.next().await;
+        let result = commit_envelope_completed(
+            first,
+            &mut committed,
+            |_| Ok(()),
+            |channel_id, pts| {
+                channel_saves.push((channel_id, pts));
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(ClientError::UpdateHandlerFailed)));
+        assert!(channel_saves.is_empty());
+        assert_eq!(committed, state(1, 0, 0, 0));
+    }
+
+
+
+    #[test]
+    fn channel_too_long_snapshot_requires_matching_dialog_pts() {
+        assert_eq!(channel_too_long_pts(7, &dialog_fixture(7, Some(12))).unwrap(), 12);
+        assert!(matches!(
+            channel_too_long_pts(7, &dialog_fixture(8, Some(12))),
+            Err(ClientError::ChannelRecoveryIncomplete {
+                channel_id: 7,
+                reason: "channel difference snapshot is for another channel"
+            })
+        ));
+        assert!(matches!(
+            channel_too_long_pts(7, &dialog_fixture(7, None)),
+            Err(ClientError::ChannelRecoveryIncomplete {
+                channel_id: 7,
+                reason: "channel difference snapshot lacks channel pts"
+            })
+        ));
+    }
+
+
+
+    #[test]
+    fn terminal_state_may_be_identical_but_slice_state_must_progress() {
+        let cursor = state(10, 20, 30, 40);
+        validate_recovered_state(cursor, cursor).expect("terminal channel-only state may be unchanged");
+        assert!(matches!(
+            validate_slice(cursor, cursor),
+            Err(ClientError::UpdateRecoveryIncomplete(
+                "updates difference slice did not advance"
+            ))
+        ));
+    }
+
+
 }

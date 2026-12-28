@@ -38,6 +38,40 @@ pub async fn get_sticker_set(
         .await
 }
 
+/// Fetch custom emoji sticker documents by Telegram document ID, as a user
+/// or bot. This returns metadata in server response order without downloading
+/// files. Pass up to 200 IDs; an empty list returns without making a request.
+pub async fn get_custom_emoji_stickers(
+    client: Arc<Client>,
+    document_ids: Vec<i64>,
+) -> Result<Vec<types::Document>, ClientError> {
+    let Some(request) = custom_emoji_request(document_ids)? else {
+        return Ok(Vec::new());
+    };
+    client
+        .invoke_with_retry(
+            &request,
+            Duration::from_secs(20),
+            crate::RetryPolicy::RetrySafe,
+        )
+        .await
+}
+
+fn custom_emoji_request(
+    document_ids: Vec<i64>,
+) -> Result<Option<functions::MessagesGetCustomEmojiDocuments>, ClientError> {
+    if document_ids.len() > 200 {
+        return Err(ClientError::InvalidArgument(
+            "custom emoji lookup accepts at most 200 IDs",
+        ));
+    }
+    Ok(
+        (!document_ids.is_empty()).then_some(functions::MessagesGetCustomEmojiDocuments {
+            document_id: document_ids,
+        }),
+    )
+}
+
 pub async fn create_sticker_set(
     client: Arc<Client>,
     user: types::InputUser,
@@ -235,6 +269,61 @@ pub async fn replace_sticker(
         .await
 }
 
+/// List the account's saved GIFs without downloading them. Requires a user
+/// session. Pass 0 for a full list, or reuse the returned hash to check for
+/// changes. A `NotModified` result means the caller's cache is still current.
+pub async fn get_saved_gifs(
+    client: Arc<Client>,
+    hash: i64,
+) -> Result<types::MessagesSavedGifs, ClientError> {
+    if client.stored().is_bot {
+        return Err(ClientError::InvalidArgument(
+            "listing saved GIFs requires a user session",
+        ));
+    }
+    client
+        .invoke_with_retry(
+            &functions::MessagesGetSavedGifs { hash },
+            Duration::from_secs(20),
+            crate::RetryPolicy::RetrySafe,
+        )
+        .await
+}
+
+/// Save or remove a received GIF document from a user session's saved list.
+/// The original file reference is reused. If it has expired, fetch the
+/// document again before retrying. Telegram checks animation eligibility.
+pub async fn save_gif_from_document(
+    client: Arc<Client>,
+    document: &types::Document,
+    unsave: bool,
+) -> Result<bool, ClientError> {
+    let input = gif_input_document(client.stored().is_bot, document)?;
+    save_gif(client, input, unsave).await
+}
+
+fn gif_input_document(
+    is_bot: bool,
+    document: &types::Document,
+) -> Result<types::InputDocument, ClientError> {
+    if is_bot {
+        return Err(ClientError::InvalidArgument(
+            "saving GIFs requires a user session",
+        ));
+    }
+    let types::Document::Document(document) = document else {
+        return Err(ClientError::InvalidArgument(
+            "saving a GIF requires a complete document",
+        ));
+    };
+    Ok(types::ctor::InputDocument {
+        id: document.id,
+        access_hash: document.access_hash,
+        file_reference: document.file_reference.clone(),
+    }
+    .into())
+}
+
 pub async fn save_gif(
     client: Arc<Client>,
     document: types::InputDocument,
@@ -377,4 +466,65 @@ pub async fn get_stickers_by_emoticon(
             Duration::from_secs(20),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_emoji_lookup_preserves_full_width_ids_and_batch_boundary() {
+        use crate::tl::{TlRead, TlWrite};
+        let ids = vec![9_000_000_001, -9_000_000_002, 9_000_000_001];
+        let bytes = custom_emoji_request(ids.clone())
+            .unwrap()
+            .unwrap()
+            .write_vec();
+        let mut body = bytes.as_slice();
+        let decoded = functions::MessagesGetCustomEmojiDocuments::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        assert_eq!(decoded.document_id, ids);
+        assert!(custom_emoji_request(vec![]).unwrap().is_none());
+        assert!(custom_emoji_request(vec![1; 200]).unwrap().is_some());
+        assert!(custom_emoji_request(vec![1; 201]).is_err());
+    }
+
+    #[test]
+    fn gif_save_preserves_document_reference_without_interpreting_its_ids() {
+        use crate::tl::{TlRead, TlWrite};
+        use types::ctor;
+        let doc: types::Document = ctor::Document {
+            id: 9_000_000_001,
+            access_hash: -2_000_000_001,
+            file_reference: crate::tl::primitives::TlBytes(vec![0xff, 0, 0x80]),
+            date: 100,
+            mime_type: "video/mp4".into(),
+            size: 8,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: vec![ctor::DocumentAttributeAnimated {}.into()],
+        }
+        .into();
+        for unsave in [false, true] {
+            let request = functions::MessagesSaveGif {
+                id: Box::new(gif_input_document(false, &doc).unwrap()),
+                unsave,
+            };
+            let encoded = request.write_vec();
+            let mut bytes = encoded.as_slice();
+            let decoded = functions::MessagesSaveGif::read_body(&mut bytes).unwrap();
+            assert!(bytes.is_empty());
+            assert_eq!(decoded.unsave, unsave);
+            let types::InputDocument::InputDocument(value) = *decoded.id else {
+                panic!("expected concrete document")
+            };
+            assert_eq!(
+                (value.id, value.access_hash, value.file_reference.0),
+                (9_000_000_001, -2_000_000_001, vec![0xff, 0, 0x80])
+            );
+        }
+        assert!(gif_input_document(true, &doc).is_err());
+        assert!(gif_input_document(false, &ctor::DocumentEmpty { id: 9 }.into()).is_err());
+    }
 }

@@ -442,3 +442,265 @@ pub async fn edit_bot_access_settings(
         )
         .await
 }
+
+/// Answer a Web App query by sending the prepared inline result back to
+/// the chat the Web App was opened from. The query ID comes from the
+/// `web_app_query_id` field Telegram passes to the Web App; it is
+/// short-lived, so the request is not retried after a timeout. Bots only.
+pub async fn answer_web_app_query(
+    client: Arc<Client>,
+    query_id: &str,
+    result: types::InputBotInlineResult,
+) -> Result<types::WebViewMessageSent, ClientError> {
+    if !client.stored().is_bot {
+        return Err(ClientError::InvalidArgument(
+            "answering Web App queries requires a bot session",
+        ));
+    }
+    if query_id.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "answering a Web App query requires a nonempty query id",
+        ));
+    }
+    client
+        .invoke_with_retry(
+            &functions::MessagesSendWebViewResultMessage {
+                bot_query_id: query_id.to_string(),
+                result: Box::new(result),
+            },
+            Duration::from_secs(20),
+            crate::RetryPolicy::Never,
+        )
+        .await
+}
+
+/// A Fragment collectible to look up: either a collectible username or an
+/// anonymous phone number. Exactly one variant identifies the item.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CollectibleItem {
+    Username(String),
+    Phone(String),
+}
+
+/// Look up purchase information for a Fragment collectible username or
+/// anonymous phone number. The response preserves the purchase date, fiat
+/// and crypto amounts, and the Fragment URL. Telegram serves this lookup
+/// to any session; unknown collectibles fail with the service's error.
+pub async fn get_collectible_item_info(
+    client: Arc<Client>,
+    item: CollectibleItem,
+) -> Result<types::FragmentCollectibleInfo, ClientError> {
+    let collectible = match &item {
+        CollectibleItem::Username(username) => {
+            let username = username.trim().trim_start_matches('@');
+            if username.is_empty() {
+                return Err(ClientError::InvalidArgument(
+                    "a collectible username must not be empty",
+                ));
+            }
+            types::ctor::InputCollectibleUsername {
+                username: username.to_string(),
+            }
+            .into()
+        }
+        CollectibleItem::Phone(phone) => {
+            let phone = phone.trim().trim_start_matches('+');
+            if phone.is_empty() || !phone.chars().all(|c| c.is_ascii_digit()) {
+                return Err(ClientError::InvalidArgument(
+                    "a collectible phone number must contain only digits",
+                ));
+            }
+            types::ctor::InputCollectiblePhone {
+                phone: phone.to_string(),
+            }
+            .into()
+        }
+    };
+    client
+        .invoke(
+            &functions::FragmentGetCollectibleInfo {
+                collectible: Box::new(collectible),
+            },
+            Duration::from_secs(20),
+        )
+        .await
+}
+
+/// The decision a bot reports for a join-request query: approve, decline,
+/// queue the request for later review, or continue in a web view. The raw
+/// result variants carry any additional data Telegram defines.
+pub type JoinChatDecision = types::JoinChatBotResult;
+
+/// Answer a join-request query with the bot's decision. Query identifiers
+/// are short-lived, so the answer is not retried: a timeout may already
+/// have applied the decision, and the join request's final state should
+/// be checked before answering again. Requires a bot session.
+pub async fn answer_chat_join_request_query(
+    client: Arc<Client>,
+    query_id: i64,
+    result: types::JoinChatBotResult,
+) -> Result<bool, ClientError> {
+    if !client.stored().is_bot {
+        return Err(ClientError::InvalidArgument(
+            "join-request query answers require a bot session",
+        ));
+    }
+    if query_id == 0 {
+        return Err(ClientError::InvalidArgument(
+            "a join-request query id must not be zero",
+        ));
+    }
+    client
+        .invoke_with_retry(
+            &functions::BotsSetJoinChatResults {
+                query_id,
+                result: Box::new(result),
+            },
+            Duration::from_secs(15),
+            crate::RetryPolicy::Never,
+        )
+        .await
+}
+
+/// Answer a guest-chat query with a prepared inline result. Guests
+/// writing to a channel's direct messages can trigger bot interaction,
+/// and the query identifier is short-lived, so the answer is not retried:
+/// a timeout may already have delivered the result. Requires a bot
+/// session.
+pub async fn answer_guest_query(
+    client: Arc<Client>,
+    query_id: i64,
+    result: types::InputBotInlineResult,
+) -> Result<types::InputBotInlineMessageID, ClientError> {
+    if !client.stored().is_bot {
+        return Err(ClientError::InvalidArgument(
+            "guest query answers require a bot session",
+        ));
+    }
+    if query_id == 0 {
+        return Err(ClientError::InvalidArgument(
+            "a guest query id must not be zero",
+        ));
+    }
+    client
+        .invoke_with_retry(
+            &functions::MessagesSetBotGuestChatResult {
+                query_id,
+                result: Box::new(result),
+            },
+            Duration::from_secs(15),
+            crate::RetryPolicy::Never,
+        )
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tl::{TlRead, TlWrite};
+
+    #[test]
+    fn guest_query_answer_wire_round_trip() {
+        use crate::tl::{TlRead, TlWrite};
+        let result: types::InputBotInlineResult = types::ctor::InputBotInlineResult {
+            id: "r1".into(),
+            r#type: "article".into(),
+            title: Some("t".into()),
+            description: None,
+            url: None,
+            thumb: None,
+            content: None,
+            send_message: Box::new(
+                types::ctor::InputBotInlineMessageText {
+                    no_webpage: false,
+                    invert_media: false,
+                    message: "hi".into(),
+                    entities: None,
+                    reply_markup: None,
+                }
+                .into(),
+            ),
+        }
+        .into();
+        let request = functions::MessagesSetBotGuestChatResult {
+            query_id: 7,
+            result: Box::new(result),
+        };
+        let bytes = request.write_vec();
+        let mut body = bytes.as_slice();
+        let decoded = functions::MessagesSetBotGuestChatResult::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        assert_eq!(decoded.query_id, 7);
+    }
+
+    #[test]
+    fn join_chat_query_answer_validates_and_builds_wire() {
+        use crate::tl::{TlRead, TlWrite};
+        let request = functions::BotsSetJoinChatResults {
+            query_id: 42,
+            result: Box::new(types::ctor::JoinChatBotResultApproved {}.into()),
+        };
+        let bytes = request.write_vec();
+        let mut body = bytes.as_slice();
+        let decoded = functions::BotsSetJoinChatResults::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        assert_eq!(decoded.query_id, 42);
+        assert!(matches!(
+            &*decoded.result,
+            types::JoinChatBotResult::JoinChatBotResultApproved(_)
+        ));
+    }
+
+    #[test]
+    fn collectible_lookup_validates_and_builds_wire() {
+        use crate::tl::{TlRead, TlWrite};
+        let username = types::ctor::InputCollectibleUsername {
+            username: "name".into(),
+        };
+        let request = functions::FragmentGetCollectibleInfo {
+            collectible: Box::new(username.into()),
+        };
+        let bytes = request.write_vec();
+        let mut body = bytes.as_slice();
+        let decoded = functions::FragmentGetCollectibleInfo::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        assert!(matches!(
+            &*decoded.collectible,
+            types::InputCollectible::InputCollectibleUsername(_)
+        ));
+    }
+
+    #[test]
+    fn web_app_answer_wire_roundtrip() {
+        let request = functions::MessagesSendWebViewResultMessage {
+            bot_query_id: "query-abc".to_string(),
+            result: Box::new(
+                types::ctor::InputBotInlineResult {
+                    id: "1".to_string(),
+                    r#type: "text".to_string(),
+                    title: None,
+                    description: None,
+                    url: None,
+                    thumb: None,
+                    content: None,
+                    send_message: Box::new(
+                        types::ctor::InputBotInlineMessageText {
+                            no_webpage: true,
+                            invert_media: false,
+                            message: "hello".to_string(),
+                            entities: None,
+                            reply_markup: None,
+                        }
+                        .into(),
+                    ),
+                }
+                .into(),
+            ),
+        };
+        let bytes = request.write_vec();
+        let mut body = bytes.as_slice();
+        let decoded = functions::MessagesSendWebViewResultMessage::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        assert_eq!(decoded.bot_query_id, "query-abc");
+    }
+}

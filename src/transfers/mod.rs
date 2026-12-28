@@ -18,22 +18,26 @@
 //  You should have received a copy of the GNU Affero General Public License v3.0
 //  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 
+use crate::methods::messages::{TextReply, send_as_input, text_reply_input};
 use crate::{Client, ClientError};
+use crate::mtproto::RetryPolicy;
 use crate::mtproto::session::SessionError;
 use crate::tl::TlObject;
 use crate::tl::generated::{functions, types};
 use crate::tl::primitives::TlBytes;
+use bytes::Bytes;
 use md5::{Digest, Md5};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
 pub const UPLOAD_PART_SIZE: usize = 512 * 1024;
+const SMALL_UPLOAD_LIMIT: u64 = 10 * 1024 * 1024;
 pub const DOWNLOAD_CHUNK_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_WORKERS: usize = 16;
 
@@ -59,6 +63,8 @@ pub enum TransferError {
         expected: usize,
         actual: usize,
     },
+    #[error("download stream ended with {remaining} bytes missing")]
+    IncompleteDownload { remaining: u64 },
     #[error("join error")]
     Join,
     #[error("file reference expired")]
@@ -71,7 +77,11 @@ pub enum TransferError {
 pub struct TransferOptions {
     pub workers: usize,
     pub pool_size: Option<usize>,
+    /// Upload part size. It must be a nonzero multiple of 1 KiB and evenly
+    /// divide Telegram's 512 KiB upload part size.
     pub part_size: usize,
+    /// Download chunk size. It must be a nonzero multiple of 4 KiB that divides
+    /// 1 MiB. Smaller sizes request direct downloads without CDN redirects.
     pub chunk_size: usize,
     pub timeout: Duration,
     pub memory_gate: Option<MemoryGate>,
@@ -112,8 +122,10 @@ pub enum GatePermit {
 
 impl MemoryGate {
     /// `shared_chunks` slots are available to all traffic; `premium_chunks`
-    /// additional slots are reserved for priority streams. Total worst-case
-    /// in-flight plaintext is therefore (shared + premium) * chunk_size.
+    /// additional slots are reserved for priority streams.
+    /// The gate bounds pending chunk payloads up to the stream's ordered
+    /// output queue. For mixed sizes, use the largest configured chunk size
+    /// when estimating plaintext bytes; output queues are separate.
     pub fn new(shared_chunks: usize, premium_chunks: usize) -> Self {
         Self {
             shared: Arc::new(Semaphore::new(shared_chunks.max(1))),
@@ -156,6 +168,19 @@ impl MemoryGate {
     }
 }
 
+fn upload_part_count(size: u64, part_size: usize) -> Result<i32, ClientError> {
+    if size == 0 {
+        return Err(ClientError::InvalidArgument("cannot upload an empty file"));
+    }
+    if part_size == 0 || part_size % 1024 != 0 || UPLOAD_PART_SIZE % part_size != 0 {
+        return Err(ClientError::InvalidArgument(
+            "upload part size must be a multiple of 1 KiB and divide 512 KiB",
+        ));
+    }
+    i32::try_from(size.div_ceil(part_size as u64))
+        .map_err(|_| ClientError::InvalidArgument("upload requires too many parts"))
+}
+
 #[derive(Debug, Clone)]
 pub struct UploadedFile {
     pub input_file: types::InputFile,
@@ -163,36 +188,214 @@ pub struct UploadedFile {
     pub parts: i32,
 }
 
+/// A snapshot of an upload's acknowledged payload bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UploadProgress {
+    /// Bytes in parts that Telegram has acknowledged.
+    pub uploaded_bytes: u64,
+    /// The total file size in bytes.
+    pub total_bytes: u64,
+}
+
+type TransferProgressCallback<'a> = &'a mut (dyn FnMut(u64, u64) + Send);
+
+struct TransferProgressReporter<'a> {
+    callback: TransferProgressCallback<'a>,
+    bytes: watch::Sender<u64>,
+    updates: watch::Receiver<u64>,
+}
+
+impl<'a> TransferProgressReporter<'a> {
+    fn new(callback: TransferProgressCallback<'a>) -> Self {
+        let (bytes, updates) = watch::channel(0);
+        Self {
+            callback,
+            bytes,
+            updates,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum UploadSource {
+    File(PathBuf),
+    Bytes(Bytes),
+}
+
+enum UploadReader {
+    File(tokio::fs::File),
+    Bytes(Bytes),
+}
+
+impl UploadSource {
+    async fn open(self) -> std::io::Result<UploadReader> {
+        match self {
+            Self::File(path) => Ok(UploadReader::File(tokio::fs::File::open(path).await?)),
+            Self::Bytes(bytes) => Ok(UploadReader::Bytes(bytes)),
+        }
+    }
+}
+
+impl UploadReader {
+    async fn read_part(&mut self, offset: u64, len: usize) -> std::io::Result<TlBytes> {
+        match self {
+            Self::File(file) => {
+                let mut bytes = vec![0; len];
+                file.seek(std::io::SeekFrom::Start(offset)).await?;
+                file.read_exact(&mut bytes).await?;
+                Ok(TlBytes(bytes))
+            }
+            Self::Bytes(bytes) => {
+                let start = usize::try_from(offset).ok();
+                let part = start.and_then(|start| {
+                    let end = start.checked_add(len)?;
+                    bytes.get(start..end)
+                });
+                part.map(TlBytes::from).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "upload part is outside the source",
+                    )
+                })
+            }
+        }
+    }
+}
+
+struct UploadPlan {
+    source: UploadSource,
+    size: u64,
+    parts: i32,
+    checksum: Option<String>,
+}
+
+impl UploadPlan {
+    async fn from_file(path: &Path, part_size: usize) -> Result<Self, TransferError> {
+        let mut file = tokio::fs::File::open(path).await?;
+        let size = file.metadata().await?.len();
+        let parts = upload_part_count(size, part_size)?;
+        let checksum = if size <= SMALL_UPLOAD_LIMIT {
+            let mut hasher = Md5::new();
+            let mut remaining = size;
+            let mut buffer = vec![0; remaining.min(1024 * 1024) as usize];
+            while remaining > 0 {
+                let len = remaining.min(buffer.len() as u64) as usize;
+                file.read_exact(&mut buffer[..len]).await?;
+                hasher.update(&buffer[..len]);
+                remaining -= len as u64;
+            }
+            Some(hex::encode(hasher.finalize()))
+        } else {
+            None
+        };
+        Ok(Self {
+            source: UploadSource::File(path.to_path_buf()),
+            size,
+            parts,
+            checksum,
+        })
+    }
+
+    fn from_bytes(bytes: Bytes, part_size: usize) -> Result<Self, ClientError> {
+        let size = bytes.len() as u64;
+        let parts = upload_part_count(size, part_size)?;
+        let checksum = (size <= SMALL_UPLOAD_LIMIT).then(|| hex::encode(Md5::digest(&bytes)));
+        Ok(Self {
+            source: UploadSource::Bytes(bytes),
+            size,
+            parts,
+            checksum,
+        })
+    }
+}
+
 /// Upload a local file without sending a message.
 ///
 /// Pass the result to a helper such as [`send_uploaded_document_to_with_caption`].
+/// The file must not be modified while the upload is in progress.
 pub async fn upload_file(
     client: Arc<Client>,
     path: impl AsRef<Path>,
     file_name: String,
     options: TransferOptions,
 ) -> Result<UploadedFile, TransferError> {
-    let path = path.as_ref();
-    let mut file = tokio::fs::File::open(path).await?;
-    let size = file.metadata().await?.len();
-    let part_size = options.part_size;
-    let parts = size.div_ceil(part_size as u64) as i32;
-    let is_big = size > 10 * 1024 * 1024;
-    let file_id = rand::random::<i64>();
-    let md5_sum = if is_big {
-        None
-    } else {
-        let mut hasher = Md5::new();
-        let mut buffer = vec![0u8; 1024 * 1024];
-        loop {
-            let read = file.read(&mut buffer).await?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
-        Some(hasher)
+    let plan = UploadPlan::from_file(path.as_ref(), options.part_size).await?;
+    upload_prepared(client, plan, file_name, options, None).await
+}
+
+/// Upload in-memory bytes without writing a temporary file or sending a message.
+///
+/// Workers share the source buffer. Pass a `Vec<u8>` to transfer ownership
+/// or a [`Bytes`] value to share a buffer you already hold. The result works
+/// with the same send helpers as [`upload_file`].
+pub async fn upload_bytes(
+    client: Arc<Client>,
+    bytes: impl Into<Bytes>,
+    file_name: String,
+    options: TransferOptions,
+) -> Result<UploadedFile, TransferError> {
+    let plan = UploadPlan::from_bytes(bytes.into(), options.part_size)?;
+    upload_prepared(client, plan, file_name, options, None).await
+}
+
+/// Upload a local file and report acknowledged bytes.
+///
+/// The callback runs serially as part of the upload future. Updates can be
+/// coalesced; a successful upload reports the full size exactly once. Keep
+/// the callback brief, and drop the upload future to cancel. As with
+/// [`upload_file`], the file must not change during upload.
+pub async fn upload_file_with_progress(
+    client: Arc<Client>,
+    path: impl AsRef<Path>,
+    file_name: String,
+    options: TransferOptions,
+    mut progress: impl FnMut(UploadProgress) + Send,
+) -> Result<UploadedFile, TransferError> {
+    let plan = UploadPlan::from_file(path.as_ref(), options.part_size).await?;
+    let mut callback = |uploaded_bytes, total_bytes| {
+        progress(UploadProgress {
+            uploaded_bytes,
+            total_bytes,
+        })
     };
+    upload_prepared(client, plan, file_name, options, Some(&mut callback)).await
+}
+
+/// Upload an in-memory buffer with the progress behavior of
+/// [`upload_file_with_progress`].
+pub async fn upload_bytes_with_progress(
+    client: Arc<Client>,
+    bytes: impl Into<Bytes>,
+    file_name: String,
+    options: TransferOptions,
+    mut progress: impl FnMut(UploadProgress) + Send,
+) -> Result<UploadedFile, TransferError> {
+    let plan = UploadPlan::from_bytes(bytes.into(), options.part_size)?;
+    let mut callback = |uploaded_bytes, total_bytes| {
+        progress(UploadProgress {
+            uploaded_bytes,
+            total_bytes,
+        })
+    };
+    upload_prepared(client, plan, file_name, options, Some(&mut callback)).await
+}
+
+async fn upload_prepared(
+    client: Arc<Client>,
+    plan: UploadPlan,
+    file_name: String,
+    options: TransferOptions,
+    progress: Option<TransferProgressCallback<'_>>,
+) -> Result<UploadedFile, TransferError> {
+    let UploadPlan {
+        source,
+        size,
+        parts,
+        checksum,
+    } = plan;
+    let is_big = checksum.is_none();
+    let part_size = options.part_size;
+    let file_id = rand::random::<i64>();
     let default_pool_size = if client.stored().is_bot { 12 } else { 28 };
     let pool_size = options
         .pool_size
@@ -206,75 +409,69 @@ pub async fn upload_file(
         (0..parts).collect::<std::collections::VecDeque<_>>(),
     ));
     let mut tasks = JoinSet::new();
+    let progress = progress.map(TransferProgressReporter::new);
 
     for worker_index in 0..workers.min(parts.max(1) as usize) {
         let session = pool[worker_index % pool.len()].clone();
         let work = work.clone();
-        let path = path.to_path_buf();
+        let source = source.clone();
         let timeout = options.timeout;
         let client = client.clone();
+        let acknowledged = progress.as_ref().map(|reporter| reporter.bytes.clone());
         tasks.spawn(async move {
-            let mut file = tokio::fs::File::open(&path).await?;
+            let mut reader = source.open().await?;
             loop {
                 let part = {
                     let mut guard = work.lock().expect("upload work queue poisoned");
                     guard.pop_front()
                 };
                 let Some(part) = part else {
-                    return Ok::<bool, TransferError>(true);
+                    return Ok::<(), TransferError>(());
                 };
                 let offset = part as u64 * part_size as u64;
                 let remaining = size - offset;
                 let len = remaining.min(part_size as u64) as usize;
-                let mut bytes = vec![0u8; len];
-                file.seek(std::io::SeekFrom::Start(offset)).await?;
-                file.read_exact(&mut bytes).await?;
+                let bytes = reader.read_part(offset, len).await?;
                 let query = if is_big {
                     functions::UploadSaveBigFilePart {
                         file_id,
                         file_part: part,
                         file_total_parts: parts,
-                        bytes: TlBytes(bytes),
+                        bytes,
                     }
                     .object_vec()
                 } else {
                     functions::UploadSaveFilePart {
                         file_id,
                         file_part: part,
-                        bytes: TlBytes(bytes),
+                        bytes,
                     }
                     .object_vec()
                 };
                 if !invoke_bool_with_retries(&client, &session, Arc::from(query), timeout).await? {
-                    return Ok(false);
+                    return Err(TransferError::UploadRejected);
+                }
+                if let Some(acknowledged) = &acknowledged {
+                    acknowledged.send_modify(|bytes| *bytes += len as u64);
                 }
             }
         });
     }
 
-    while let Some(result) = tasks.join_next().await {
-        if result.map_err(|_| TransferError::Join)?? {
-        } else {
-            return Err(TransferError::UploadRejected);
-        }
-    }
+    finish_transfer_tasks(tasks, size, progress).await?;
 
-    let input_file = if is_big {
-        types::InputFile::InputFileBig(types::ctor::InputFileBig {
-            id: file_id,
-            parts,
-            name: file_name,
-        })
-    } else {
+    let input_file = if let Some(md5_checksum) = checksum {
         types::InputFile::InputFile(types::ctor::InputFile {
             id: file_id,
             parts,
             name: file_name,
-            md5_checksum: hex::encode(
-                md5_sum
-                    .expect("small uploads always have an md5 state")
-                    .finalize(),
-            ),
+            md5_checksum,
+        })
+    } else {
+        types::InputFile::InputFileBig(types::ctor::InputFileBig {
+            id: file_id,
+            parts,
+            name: file_name,
         })
     };
     Ok(UploadedFile {
@@ -282,6 +479,49 @@ pub async fn upload_file(
         size,
         parts,
     })
+}
+
+async fn finish_transfer_tasks(
+    mut tasks: JoinSet<Result<(), TransferError>>,
+    total_bytes: u64,
+    progress: Option<TransferProgressReporter<'_>>,
+) -> Result<(), TransferError> {
+    if let Some(TransferProgressReporter {
+        callback,
+        bytes,
+        updates,
+    }) = progress
+    {
+        drop(bytes);
+        report_transfer_progress(tasks, updates, total_bytes, callback).await
+    } else {
+        while let Some(result) = tasks.join_next().await {
+            result.map_err(|_| TransferError::Join)??;
+        }
+        Ok(())
+    }
+}
+
+async fn report_transfer_progress(
+    mut tasks: JoinSet<Result<(), TransferError>>,
+    mut acknowledged: watch::Receiver<u64>,
+    total_bytes: u64,
+    callback: TransferProgressCallback<'_>,
+) -> Result<(), TransferError> {
+    while !tasks.is_empty() {
+        tokio::select! {
+            Some(result) = tasks.join_next() => result.map_err(|_| TransferError::Join)??,
+            Ok(()) = acknowledged.changed() => {
+                let uploaded_bytes = *acknowledged.borrow_and_update();
+                // Reserve completion for successful exits from all workers.
+                if uploaded_bytes < total_bytes {
+                    callback(uploaded_bytes, total_bytes);
+                }
+            }
+        }
+    }
+    callback(total_bytes, total_bytes);
+    Ok(())
 }
 
 async fn invoke_bool_with_retries(
@@ -294,7 +534,7 @@ async fn invoke_bool_with_retries(
     loop {
         client.wait_flood_backoff("upload.saveFilePart").await;
         match session
-            .invoke_serialized_arc(body.clone(), true, timeout)
+            .invoke_serialized_arc_with_retry(body.clone(), true, timeout, RetryPolicy::RetrySafe)
             .await
         {
             Ok(result) => {
@@ -887,6 +1127,106 @@ async fn send_uploaded_audio_kind_to(
     send_media_document(client, peer, media, caption).await
 }
 
+/// Metadata and an optional uploaded thumbnail for profile audio.
+#[derive(Clone, Debug)]
+pub struct ProfileAudioUploadOptions {
+    pub file_name: String,
+    pub mime_type: String,
+    /// Duration in seconds; use 0 if not known.
+    pub duration: i32,
+    pub title: Option<String>,
+    pub performer: Option<String>,
+    pub thumbnail: Option<UploadedFile>,
+}
+
+/// Register uploaded audio and add it to the start of your profile's music
+/// list in a user session, without posting a message. Use [`upload_file`] or
+/// [`upload_bytes`] first. Both uploads must belong to the same account.
+/// Registration and saving are separate requests and neither is retried on
+/// ambiguous failure. Returns Telegram's result from the save request.
+pub async fn add_uploaded_profile_audio(
+    client: Arc<Client>,
+    uploaded: UploadedFile,
+    options: ProfileAudioUploadOptions,
+) -> Result<bool, TransferError> {
+    let request =
+        profile_audio_upload_request(client.stored().is_bot, uploaded.input_file, options)?;
+    let response = client
+        .invoke_with_retry(&request, Duration::from_secs(30), RetryPolicy::Never)
+        .await?;
+    let document = registered_profile_audio(response)?;
+    Ok(crate::account::update_profile_audio(
+        client,
+        document,
+        crate::account::ProfileAudioChange::Place { after: None },
+    )
+    .await?)
+}
+
+fn profile_audio_upload_request(
+    is_bot: bool,
+    file: types::InputFile,
+    options: ProfileAudioUploadOptions,
+) -> Result<functions::MessagesUploadMedia, ClientError> {
+    if is_bot {
+        return Err(ClientError::InvalidArgument(
+            "adding uploaded profile audio requires a user session",
+        ));
+    }
+    if options.file_name.trim().is_empty()
+        || options.mime_type.trim().is_empty()
+        || options.duration < 0
+    {
+        return Err(ClientError::InvalidArgument(
+            "profile audio requires a filename, MIME type, and nonnegative duration",
+        ));
+    }
+    let attributes = vec![
+        types::ctor::DocumentAttributeFilename {
+            file_name: options.file_name,
+        }
+        .into(),
+        types::ctor::DocumentAttributeAudio {
+            voice: false,
+            duration: options.duration,
+            title: options.title,
+            performer: options.performer,
+            waveform: None,
+        }
+        .into(),
+    ];
+    let media = types::ctor::InputMediaUploadedDocument {
+        nosound_video: false,
+        force_file: false,
+        spoiler: false,
+        file: Box::new(file),
+        thumb: options.thumbnail.map(|thumb| Box::new(thumb.input_file)),
+        mime_type: options.mime_type,
+        attributes,
+        stickers: None,
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+    };
+    Ok(functions::MessagesUploadMedia {
+        business_connection_id: None,
+        peer: Box::new(types::ctor::InputPeerSelf {}.into()),
+        media: Box::new(media.into()),
+    })
+}
+
+fn registered_profile_audio(
+    response: types::MessageMedia,
+) -> Result<types::InputDocument, TransferError> {
+    let types::MessageMedia::MessageMediaDocument(media) = response else {
+        return Err(TransferError::UnexpectedResponse);
+    };
+    Ok(*media
+        .document
+        .and_then(|document| registered_document_id(*document))
+        .ok_or(TransferError::UnexpectedResponse)?)
+}
+
 /// Send an existing Telegram document without uploading it again.
 ///
 /// Use a document reference from the same account; file references can expire.
@@ -1151,6 +1491,86 @@ pub struct DownloadedFile {
     pub chunks: u64,
 }
 
+#[derive(Clone, Copy)]
+struct DownloadPlan {
+    size: u64,
+    chunk_size: u64,
+    first_chunk: u64,
+    end_chunk: u64,
+}
+
+impl DownloadPlan {
+    fn new(size: u64, start: u64, end: u64, chunk_size: usize) -> Result<Self, ClientError> {
+        if chunk_size == 0 || chunk_size % 4096 != 0 || DOWNLOAD_CHUNK_SIZE % chunk_size != 0 {
+            return Err(ClientError::InvalidArgument(
+                "download chunk size must be a multiple of 4 KiB and divide 1 MiB",
+            ));
+        }
+        if size > i64::MAX as u64 || start > end || end > size {
+            return Err(ClientError::InvalidArgument("invalid download size or range"));
+        }
+        let chunk_size = chunk_size as u64;
+        let first_chunk = start / chunk_size;
+        let end_chunk = if start == end {
+            first_chunk
+        } else {
+            end.div_ceil(chunk_size)
+        };
+        Ok(Self {
+            size,
+            chunk_size,
+            first_chunk,
+            end_chunk,
+        })
+    }
+
+    fn jobs(self) -> std::ops::Range<u64> {
+        self.first_chunk..self.end_chunk
+    }
+
+    fn offset(self, chunk: u64) -> u64 {
+        chunk * self.chunk_size
+    }
+
+    fn chunk_count(self) -> u64 {
+        self.end_chunk - self.first_chunk
+    }
+
+    fn max_parallelism(self) -> usize {
+        usize::try_from(self.chunk_count().max(1)).unwrap_or(usize::MAX)
+    }
+
+    fn expected(self, offset: u64) -> usize {
+        (self.size - offset).min(self.chunk_size) as usize
+    }
+
+    fn remaining_from(self, chunk: u64) -> u64 {
+        self.offset(self.end_chunk)
+            .min(self.size)
+            .saturating_sub(self.offset(chunk))
+    }
+
+    fn request(self, location: types::InputFileLocation, offset: u64) -> functions::UploadGetFile {
+        functions::UploadGetFile {
+            precise: false,
+            // The CDN verifier expects full hash segments within each request.
+            cdn_supported: self.chunk_size == DOWNLOAD_CHUNK_SIZE as u64,
+            location: Box::new(location),
+            offset: offset as i64,
+            limit: self.chunk_size as i32,
+        }
+    }
+}
+
+/// A snapshot of the bytes written to the download output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DownloadProgress {
+    /// Bytes accepted by the file writers, not necessarily on durable storage.
+    pub written_bytes: u64,
+    /// The expected file size in bytes.
+    pub total_bytes: u64,
+}
+
 pub async fn download_file(
     client: Arc<Client>,
     dc_id: i32,
@@ -1171,30 +1591,75 @@ pub async fn download_file_with_refresh(
     options: TransferOptions,
     refresh: Option<DocumentRefresh>,
 ) -> Result<DownloadedFile, TransferError> {
-    use std::collections::VecDeque;
+    download_file_inner(
+        DownloadSource {
+            client,
+            dc_id,
+            location,
+            refresh,
+        },
+        size,
+        output.as_ref(),
+        options,
+        None,
+    )
+    .await
+}
 
-    let chunk_count = size.div_ceil(options.chunk_size as u64) as usize;
+/// Download a file to disk and report progress as validated chunks are written.
+///
+/// The source can include an expired-reference refresh route. Callbacks run
+/// serially, may skip intermediate values, and report the full size only
+/// after all workers finish and flush. This does not sync the file to durable
+/// storage. On failure or cancellation the output may contain a partial file.
+pub async fn download_file_with_progress(
+    source: DownloadSource,
+    size: u64,
+    output: impl AsRef<Path>,
+    options: TransferOptions,
+    mut progress: impl FnMut(DownloadProgress) + Send,
+) -> Result<DownloadedFile, TransferError> {
+    let mut callback = |written_bytes, total_bytes| {
+        progress(DownloadProgress {
+            written_bytes,
+            total_bytes,
+        })
+    };
+    download_file_inner(source, size, output.as_ref(), options, Some(&mut callback)).await
+}
+
+async fn download_file_inner(
+    source: DownloadSource,
+    size: u64,
+    output: &Path,
+    options: TransferOptions,
+    progress: Option<TransferProgressCallback<'_>>,
+) -> Result<DownloadedFile, TransferError> {
+    let DownloadSource {
+        client,
+        dc_id,
+        location,
+        refresh,
+    } = source;
+    let plan = DownloadPlan::new(size, 0, size, options.chunk_size)?;
     // Telegram can throttle or drop pipelined requests, so default to one TCP lane per worker.
-    let workers = options.workers.max(1).min(chunk_count.max(1));
+    let workers = options.workers.max(1).min(plan.max_parallelism());
     let pool_size = options
         .pool_size
         .unwrap_or(workers)
         .max(1)
-        .min(chunk_count.max(1));
+        .min(plan.max_parallelism());
     let pool = client.media_session_pool(dc_id, pool_size).await?;
-    let output = output.as_ref().to_path_buf();
+    let output = output.to_path_buf();
     let out = tokio::fs::File::create(&output).await?;
     out.set_len(size).await?;
     drop(out);
 
-    let chunks = size.div_ceil(options.chunk_size as u64);
-    let work = Arc::new(std::sync::Mutex::new(
-        (0..chunks)
-            .map(|chunk| chunk * options.chunk_size as u64)
-            .collect::<VecDeque<_>>(),
-    ));
+    let chunks = plan.chunk_count();
+    let work = Arc::new(std::sync::Mutex::new(plan.jobs()));
     let location = Arc::new(std::sync::RwLock::new(location));
     let mut tasks = JoinSet::new();
+    let progress = progress.map(TransferProgressReporter::new);
 
     for worker_index in 0..workers {
         let session = pool[worker_index % pool.len()].clone();
@@ -1202,9 +1667,9 @@ pub async fn download_file_with_refresh(
         let location = location.clone();
         let output = output.clone();
         let timeout = options.timeout;
-        let chunk_size = options.chunk_size as u64;
         let client = client.clone();
         let refresh = refresh.clone();
+        let written = progress.as_ref().map(|reporter| reporter.bytes.clone());
         tasks.spawn(async move {
             let mut cdn_state = CdnWorkerState::default();
             let mut writer = tokio::fs::OpenOptions::new()
@@ -1212,14 +1677,16 @@ pub async fn download_file_with_refresh(
                 .open(&output)
                 .await?;
             loop {
-                let offset = {
+                let chunk = {
                     let mut guard = work.lock().expect("download work queue poisoned");
-                    guard.pop_front()
+                    guard.next()
                 };
-                let Some(offset) = offset else {
+                let Some(chunk) = chunk else {
+                    writer.flush().await?;
                     return Ok::<(), TransferError>(());
                 };
-                let expected = (size - offset).min(chunk_size) as usize;
+                let offset = plan.offset(chunk);
+                let expected = plan.expected(offset);
                 let bytes = download_chunk_with_retries(
                     client.clone(),
                     dc_id,
@@ -1228,28 +1695,40 @@ pub async fn download_file_with_refresh(
                     location.clone(),
                     refresh.clone(),
                     offset,
-                    expected as i32,
+                    plan,
                     timeout,
                     &mut cdn_state,
                 )
                 .await?;
-                if bytes.len() != expected {
-                    return Err(TransferError::ShortChunk {
-                        offset,
-                        expected,
-                        actual: bytes.len(),
-                    });
-                }
-                writer.seek(std::io::SeekFrom::Start(offset)).await?;
-                writer.write_all(&bytes).await?;
+                write_download_chunk(&mut writer, offset, expected, &bytes, written.as_ref()).await?;
             }
         });
     }
 
-    while let Some(result) = tasks.join_next().await {
-        result.map_err(|_| TransferError::Join)??;
-    }
+    finish_transfer_tasks(tasks, size, progress).await?;
     Ok(DownloadedFile { size, chunks })
+}
+
+async fn write_download_chunk(
+    writer: &mut (impl tokio::io::AsyncWrite + tokio::io::AsyncSeek + Unpin),
+    offset: u64,
+    expected: usize,
+    bytes: &[u8],
+    progress: Option<&watch::Sender<u64>>,
+) -> Result<(), TransferError> {
+    if bytes.len() != expected {
+        return Err(TransferError::ShortChunk {
+            offset,
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    writer.seek(std::io::SeekFrom::Start(offset)).await?;
+    writer.write_all(bytes).await?;
+    if let Some(progress) = progress {
+        progress.send_modify(|written| *written += bytes.len() as u64);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1404,7 +1883,7 @@ async fn download_chunk_with_retries(
     location: Arc<std::sync::RwLock<types::InputFileLocation>>,
     refresh: Option<DocumentRefresh>,
     offset: u64,
-    limit: i32,
+    plan: DownloadPlan,
     timeout: Duration,
     cdn_state: &mut CdnWorkerState,
 ) -> Result<Vec<u8>, TransferError> {
@@ -1418,18 +1897,9 @@ async fn download_chunk_with_retries(
             .read()
             .expect("download location lock poisoned")
             .clone();
-        // Telegram rejects arbitrary final-chunk limits even when they are
-        // aligned. Use the standard 1 MiB wire request; Telegram truncates the
-        // response at EOF and the caller still validates the exact remaining
-        // byte count.
-        let request_limit = 1024 * 1024i32;
-        let query = functions::UploadGetFile {
-            precise: false,
-            cdn_supported: true,
-            location: Box::new(current_location),
-            offset: offset as i64,
-            limit: request_limit,
-        };
+        // Keep the wire limit aligned even for a short file tail.
+        let query = plan.request(current_location, offset);
+        let request_limit = query.limit;
         if let Some(redirect) = cdn_state.redirect.clone() {
             return download_cdn_chunk(client, redirect, offset, request_limit, timeout, cdn_state)
                 .await;
@@ -1442,13 +1912,16 @@ async fn download_chunk_with_retries(
             Ok(types::UploadFile::UploadFile(file)) => {
                 tracing::debug!(
                     offset,
-                    limit,
+                    limit = request_limit,
                     elapsed_ms = started.elapsed().as_millis(),
                     "getFile chunk complete"
                 );
                 return Ok(file.bytes.0);
             }
             Ok(types::UploadFile::UploadFileCdnRedirect(redirect)) => {
+                if !query.cdn_supported {
+                    return Err(TransferError::CdnRedirect);
+                }
                 tracing::debug!(dc_id = redirect.dc_id, offset, "getFile redirected to CDN");
                 cdn_state.redirect = Some(redirect.clone());
                 return download_cdn_chunk(
@@ -1547,6 +2020,9 @@ async fn download_chunk_with_retries(
 }
 
 fn retryable_session_error(err: &SessionError) -> bool {
+    if let SessionError::OutcomeUnknown { source } = err {
+        return retryable_session_error(source);
+    }
     matches!(
         err,
         SessionError::ConnectionLost
@@ -1567,17 +2043,20 @@ fn flood_wait_seconds(err: &SessionError) -> Option<u64> {
         return None;
     }
     if message.starts_with("FLOOD_WAIT_") || message.starts_with("FLOOD_PREMIUM_WAIT_") {
-        return message.rsplit('_').next()?.parse().ok();
+        return err.flood_wait().map(|delay| delay.as_secs());
     }
     Some(1)
 }
 
-/// Bounded-memory ordered download stream for HTTP serving and other
-/// consumers. At most one network chunk per worker plus a small ordered
-/// prefetch queue is resident; slow consumers backpressure Telegram fetching.
+/// Bounded-memory ordered download stream for HTTP serving and other consumers.
+/// The fetch and reorder pipeline holds at most one chunk slot per worker in
+/// total, plus an ordered output queue of at most two chunks (one for a single
+/// worker). Slow consumers backpressure Telegram fetching.
+/// A premature end is a stream error, not a successful EOF.
 pub struct DownloadStream {
     receiver: tokio::sync::mpsc::Receiver<Result<Vec<u8>, TransferError>>,
-    workers: JoinSet<()>,
+    remaining: u64,
+    finished: bool,
     sequencer: tokio::task::JoinHandle<()>,
 }
 
@@ -1588,15 +2067,164 @@ impl futures::Stream for DownloadStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(cx)
+        use std::task::Poll;
+
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        match self.receiver.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(bytes))) => {
+                let Some(remaining) = self.remaining.checked_sub(bytes.len() as u64) else {
+                    self.finished = true;
+                    self.sequencer.abort();
+                    return Poll::Ready(Some(Err(TransferError::UnexpectedResponse)));
+                };
+                self.remaining = remaining;
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.finished = true;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.finished = true;
+                let result = (self.remaining != 0).then_some(Err(
+                    TransferError::IncompleteDownload {
+                        remaining: self.remaining,
+                    },
+                ));
+                Poll::Ready(result)
+            }
+        }
     }
 }
 
 impl Drop for DownloadStream {
     fn drop(&mut self) {
-        self.workers.abort_all();
         self.sequencer.abort();
     }
+}
+
+struct StreamChunkPermits {
+    _local: OwnedSemaphorePermit,
+    _shared: Option<GatePermit>,
+}
+
+struct DownloadStreamWork {
+    slots: Arc<Semaphore>,
+    jobs: std::sync::Mutex<std::ops::Range<u64>>,
+}
+
+impl DownloadStreamWork {
+    fn new(plan: DownloadPlan, workers: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(workers)),
+            jobs: std::sync::Mutex::new(plan.jobs()),
+        }
+    }
+
+    async fn next(
+        &self,
+        gate: Option<&MemoryGate>,
+        priority: bool,
+    ) -> Option<(u64, StreamChunkPermits)> {
+        // Claim a chunk only once both budgets are available. Otherwise a
+        // waiter could hold the head of the stream behind buffered later chunks.
+        let local = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("stream semaphore is never closed");
+        let shared = match gate {
+            Some(gate) => Some(gate.acquire(priority).await),
+            None => None,
+        };
+        let chunk = self
+            .jobs
+            .lock()
+            .expect("download work queue poisoned")
+            .next()?;
+        Some((
+            chunk,
+            StreamChunkPermits {
+                _local: local,
+                _shared: shared,
+            },
+        ))
+    }
+}
+
+type CompletedDownloadChunk = (u64, Vec<u8>, StreamChunkPermits);
+
+fn start_download_stream(
+    plan: DownloadPlan,
+    mut workers: JoinSet<Result<(), TransferError>>,
+    mut completed: tokio::sync::mpsc::Receiver<CompletedDownloadChunk>,
+) -> DownloadStream {
+    let (output, receiver) = tokio::sync::mpsc::channel(workers.len().clamp(1, 2));
+    let sequencer = tokio::spawn(async move {
+        let result = sequence_download(plan, &mut workers, &mut completed, &output).await;
+        // Abort outstanding workers and release queued permits before sending a terminal error.
+        drop(workers);
+        drop(completed);
+        if let Err(err) = result {
+            let _ = output.send(Err(err)).await;
+        }
+    });
+    DownloadStream {
+        receiver,
+        sequencer,
+        remaining: plan.remaining_from(plan.first_chunk),
+        finished: false,
+    }
+}
+
+async fn sequence_download(
+    plan: DownloadPlan,
+    workers: &mut JoinSet<Result<(), TransferError>>,
+    completed: &mut tokio::sync::mpsc::Receiver<CompletedDownloadChunk>,
+    output: &tokio::sync::mpsc::Sender<Result<Vec<u8>, TransferError>>,
+) -> Result<(), TransferError> {
+    use std::collections::BTreeMap;
+
+    let mut pending = BTreeMap::new();
+    let mut next_chunk = plan.first_chunk;
+    while next_chunk < plan.end_chunk {
+        tokio::select! {
+            biased;
+            Some(result) = workers.join_next(), if !workers.is_empty() => {
+                result.map_err(|_| TransferError::Join)??;
+            }
+            entry = completed.recv() => {
+                let Some((chunk, bytes, permits)) = entry else {
+                    // Worker senders can disappear before their tasks become joinable.
+                    // Preserve any worker error before reporting an incomplete stream.
+                    while let Some(result) = workers.join_next().await {
+                        result.map_err(|_| TransferError::Join)??;
+                    }
+                    return Err(TransferError::IncompleteDownload {
+                        remaining: plan.remaining_from(next_chunk),
+                    });
+                };
+                if chunk < next_chunk
+                    || chunk >= plan.end_chunk
+                    || pending.insert(chunk, (bytes, permits)).is_some()
+                {
+                    return Err(TransferError::UnexpectedResponse);
+                }
+                while let Some((bytes, permits)) = pending.remove(&next_chunk) {
+                    if output.send(Ok(bytes)).await.is_err() {
+                        return Ok(());
+                    }
+                    drop(permits);
+                    next_chunk += 1;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn download_stream(
@@ -1617,6 +2245,7 @@ pub async fn download_stream_with_refresh(
     options: TransferOptions,
     refresh: Option<DocumentRefresh>,
 ) -> Result<DownloadStream, TransferError> {
+    let plan = DownloadPlan::new(size, 0, size, options.chunk_size)?;
     download_stream_inner(
         vec![DownloadSource {
             client,
@@ -1624,9 +2253,7 @@ pub async fn download_stream_with_refresh(
             location,
             refresh,
         }],
-        size,
-        0,
-        size,
+        plan,
         options,
     )
     .await
@@ -1634,27 +2261,18 @@ pub async fn download_stream_with_refresh(
 
 async fn download_stream_inner(
     sources: Vec<DownloadSource>,
-    size: u64,
-    range_start: u64,
-    range_end_exclusive: u64,
+    plan: DownloadPlan,
     options: TransferOptions,
 ) -> Result<DownloadStream, TransferError> {
-    use std::collections::{BTreeMap, VecDeque};
-
-    let chunk_size_u64 = options.chunk_size as u64;
-    let aligned_start = (range_start / chunk_size_u64) * chunk_size_u64;
-    let range_end_exclusive = range_end_exclusive.min(size);
-    let aligned_end = range_end_exclusive.div_ceil(chunk_size_u64) * chunk_size_u64;
-    let chunks = (aligned_end - aligned_start).div_ceil(chunk_size_u64);
     if sources.is_empty() {
         return Err(TransferError::UnexpectedResponse);
     }
-    let workers_count = options.workers.max(1).min(chunks.max(1) as usize);
+    let workers_count = options.workers.max(1).min(plan.max_parallelism());
     let pool_size = options
         .pool_size
         .unwrap_or(workers_count.div_ceil(sources.len()))
         .max(1)
-        .min(chunks.max(1) as usize);
+        .min(plan.max_parallelism());
     let prepared_sources =
         futures::future::join_all(sources.into_iter().map(|source| async move {
             let pool = source
@@ -1675,15 +2293,9 @@ async fn download_stream_inner(
         prepared.push(source?);
     }
     let sources = Arc::new(prepared);
-    let work = Arc::new(std::sync::Mutex::new(
-        (0..chunks)
-            .map(|chunk| aligned_start + chunk * chunk_size_u64)
-            .collect::<VecDeque<_>>(),
-    ));
-    let (completed_tx, mut completed_rx) =
-        tokio::sync::mpsc::channel::<(u64, Result<Vec<u8>, TransferError>, Option<GatePermit>)>(
-            workers_count,
-        );
+    let work = Arc::new(DownloadStreamWork::new(plan, workers_count));
+    let (completed_tx, completed_rx) =
+        tokio::sync::mpsc::channel::<CompletedDownloadChunk>(workers_count);
     let mut workers = JoinSet::new();
 
     for worker_index in 0..workers_count {
@@ -1694,7 +2306,6 @@ async fn download_stream_inner(
         let work = work.clone();
         let location = location.clone();
         let timeout = options.timeout;
-        let chunk_size = options.chunk_size as u64;
         let completed_tx = completed_tx.clone();
         let client = client.clone();
         let refresh = refresh.clone();
@@ -1704,18 +2315,12 @@ async fn download_stream_inner(
         workers.spawn(async move {
             let mut cdn_state = CdnWorkerState::default();
             loop {
-                // Acquire before assigning work so a blocked worker cannot hold the next needed offset.
-                let permit = match &gate {
-                    Some(gate) => Some(gate.acquire(priority).await),
-                    None => None,
+                let Some((chunk, permits)) = work.next(gate.as_ref(), priority).await else {
+                    return Ok::<(), TransferError>(());
                 };
-                let offset = {
-                    let mut guard = work.lock().expect("download work queue poisoned");
-                    guard.pop_front()
-                };
-                let Some(offset) = offset else { return };
-                let expected = (size - offset).min(chunk_size) as usize;
-                let result = download_chunk_with_retries(
+                let offset = plan.offset(chunk);
+                let expected = plan.expected(offset);
+                let bytes = download_chunk_with_retries(
                     client.clone(),
                     dc_id,
                     pool_size,
@@ -1723,68 +2328,27 @@ async fn download_stream_inner(
                     location.clone(),
                     refresh.clone(),
                     offset,
-                    expected as i32,
+                    plan,
                     timeout,
                     &mut cdn_state,
                 )
-                .await
-                .and_then(|bytes| {
-                    if bytes.len() == expected {
-                        Ok(bytes)
-                    } else {
-                        Err(TransferError::ShortChunk {
-                            offset,
-                            expected,
-                            actual: bytes.len(),
-                        })
-                    }
-                });
-                let failed = result.is_err();
-                if completed_tx.send((offset, result, permit)).await.is_err() || failed {
-                    return;
+                .await?;
+                if bytes.len() != expected {
+                    return Err(TransferError::ShortChunk {
+                        offset,
+                        expected,
+                        actual: bytes.len(),
+                    });
+                }
+                if completed_tx.send((chunk, bytes, permits)).await.is_err() {
+                    return Ok(());
                 }
             }
         });
     }
     drop(completed_tx);
 
-    let (output_tx, output_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, TransferError>>(2);
-    let total_chunks = chunks;
-    let chunk_size = options.chunk_size as u64;
-    let sequencer = tokio::spawn(async move {
-        let mut pending = BTreeMap::new();
-        let mut received = 0u64;
-        let mut next_offset = aligned_start;
-        while received < total_chunks {
-            let Some((offset, result, permit)) = completed_rx.recv().await else {
-                break;
-            };
-            received += 1;
-            match result {
-                Ok(bytes) => {
-                    // Hold the permit until the chunk leaves the reorder buffer and enters the output channel.
-                    pending.insert(offset, (bytes, permit));
-                    while let Some((bytes, permit)) = pending.remove(&next_offset) {
-                        if output_tx.send(Ok(bytes)).await.is_err() {
-                            return;
-                        }
-                        drop(permit);
-                        next_offset += chunk_size;
-                    }
-                }
-                Err(err) => {
-                    let _ = output_tx.send(Err(err)).await;
-                    return;
-                }
-            }
-        }
-    });
-
-    Ok(DownloadStream {
-        receiver: output_rx,
-        workers,
-        sequencer,
-    })
+    Ok(start_download_stream(plan, workers, completed_rx))
 }
 
 /// Ordered bounded stream trimmed to an arbitrary byte range. Network reads
@@ -1810,8 +2374,20 @@ impl futures::Stream for RangedDownloadStream {
         loop {
             match std::pin::Pin::new(&mut this.inner).poll_next(cx) {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
+                std::task::Poll::Ready(None) => {
+                    let remaining = std::mem::take(&mut this.remaining);
+                    return std::task::Poll::Ready(Some(Err(
+                        TransferError::IncompleteDownload { remaining },
+                    )));
+                }
                 std::task::Poll::Ready(Some(Err(err))) => {
+                    let remaining = std::mem::take(&mut this.remaining);
+                    let err = match err {
+                        TransferError::IncompleteDownload { .. } => {
+                            TransferError::IncompleteDownload { remaining }
+                        }
+                        other => other,
+                    };
                     return std::task::Poll::Ready(Some(Err(err)));
                 }
                 std::task::Poll::Ready(Some(Ok(chunk))) => {
@@ -1822,7 +2398,7 @@ impl futures::Stream for RangedDownloadStream {
                     let start = this.skip;
                     this.skip = 0;
                     let available = chunk.len() - start;
-                    let take = available.min(this.remaining as usize);
+                    let take = available.min(usize::try_from(this.remaining).unwrap_or(usize::MAX));
                     let bytes = if start == 0 && take == chunk.len() {
                         chunk
                     } else {
@@ -1849,13 +2425,7 @@ pub async fn download_stream_range(
     options: TransferOptions,
     refresh: Option<DocumentRefresh>,
 ) -> Result<RangedDownloadStream, TransferError> {
-    if start >= size || end_inclusive < start {
-        return Err(TransferError::UnexpectedResponse);
-    }
-    let end_inclusive = end_inclusive.min(size.saturating_sub(1));
-    let end_exclusive = end_inclusive.saturating_add(1);
-    let aligned_start = (start / options.chunk_size as u64) * options.chunk_size as u64;
-    let inner = download_stream_inner(
+    download_stream_multi_range(
         vec![DownloadSource {
             client,
             dc_id,
@@ -1864,15 +2434,10 @@ pub async fn download_stream_range(
         }],
         size,
         start,
-        end_exclusive,
+        end_inclusive,
         options,
     )
-    .await?;
-    Ok(RangedDownloadStream {
-        inner,
-        skip: (start - aligned_start) as usize,
-        remaining: end_inclusive - start + 1,
-    })
+    .await
 }
 
 /// Ordered bounded range stream striped across multiple account-specific
@@ -1890,8 +2455,9 @@ pub async fn download_stream_multi_range(
     }
     let end_inclusive = end_inclusive.min(size.saturating_sub(1));
     let end_exclusive = end_inclusive.saturating_add(1);
-    let aligned_start = (start / options.chunk_size as u64) * options.chunk_size as u64;
-    let inner = download_stream_inner(sources, size, start, end_exclusive, options).await?;
+    let plan = DownloadPlan::new(size, start, end_exclusive, options.chunk_size)?;
+    let aligned_start = plan.offset(plan.first_chunk);
+    let inner = download_stream_inner(sources, plan, options).await?;
     Ok(RangedDownloadStream {
         inner,
         skip: (start - aligned_start) as usize,
@@ -2243,6 +2809,177 @@ pub async fn download_document_thumbnail(
     .await
 }
 
+/// Prepare an uploaded or external photo or document for an album in `peer`.
+/// This registers the media with Telegram without posting a message, and
+/// returns a reference for [`send_media_group_with_options`]. For a local file,
+/// upload the bytes first and use its `InputFile` in an uploaded-media input.
+/// For external inputs Telegram fetches the URL. Use the same destination for
+/// preparation and sending, and do not assume the resulting file reference
+/// remains valid indefinitely.
+pub async fn prepare_album_media(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    media: types::InputMedia,
+) -> Result<types::InputMedia, TransferError> {
+    let request = album_upload_request(peer, media)?;
+    let response = client
+        .invoke_with_retry(&request, Duration::from_secs(30), RetryPolicy::Never)
+        .await?;
+    prepared_album_media(&request.media, response)
+}
+
+fn album_upload_request(
+    peer: types::InputPeer,
+    media: types::InputMedia,
+) -> Result<functions::MessagesUploadMedia, ClientError> {
+    if matches!(peer, types::InputPeer::InputPeerEmpty(_)) {
+        return Err(ClientError::InvalidArgument(
+            "album preparation requires a concrete peer",
+        ));
+    }
+    if matches!(&media, types::InputMedia::InputMediaUploadedPhoto(value) if value.live_photo != value.video.is_some())
+    {
+        return Err(ClientError::InvalidArgument(
+            "an uploaded live photo requires both the live-photo flag and its video reference",
+        ));
+    }
+    if !matches!(
+        media,
+        types::InputMedia::InputMediaUploadedPhoto(_)
+            | types::InputMedia::InputMediaPhotoExternal(_)
+            | types::InputMedia::InputMediaUploadedDocument(_)
+            | types::InputMedia::InputMediaDocumentExternal(_)
+    ) {
+        return Err(ClientError::InvalidArgument(
+            "album preparation requires an uploaded or external photo or document",
+        ));
+    }
+    Ok(functions::MessagesUploadMedia {
+        business_connection_id: None,
+        peer: Box::new(peer),
+        media: Box::new(media),
+    })
+}
+
+fn album_photo_id(photo: types::Photo) -> Option<Box<types::InputPhoto>> {
+    let types::Photo::Photo(photo) = photo else {
+        return None;
+    };
+    (photo.id != 0).then(|| {
+        Box::new(
+            types::ctor::InputPhoto {
+                id: photo.id,
+                access_hash: photo.access_hash,
+                file_reference: photo.file_reference,
+            }
+            .into(),
+        )
+    })
+}
+
+fn registered_document_id(document: types::Document) -> Option<Box<types::InputDocument>> {
+    let types::Document::Document(document) = document else {
+        return None;
+    };
+    (document.id != 0).then(|| {
+        Box::new(
+            types::ctor::InputDocument {
+                id: document.id,
+                access_hash: document.access_hash,
+                file_reference: document.file_reference,
+            }
+            .into(),
+        )
+    })
+}
+
+fn prepared_album_media(
+    input: &types::InputMedia,
+    response: types::MessageMedia,
+) -> Result<types::InputMedia, TransferError> {
+    use types::{InputMedia, MessageMedia};
+    match (input, response) {
+        (
+            InputMedia::InputMediaUploadedPhoto(_) | InputMedia::InputMediaPhotoExternal(_),
+            MessageMedia::MessageMediaPhoto(media),
+        ) => {
+            let (spoiler, ttl_seconds, live_photo, video) = match input {
+                InputMedia::InputMediaUploadedPhoto(value) => (
+                    value.spoiler,
+                    value.ttl_seconds,
+                    value.live_photo,
+                    value.video.as_ref(),
+                ),
+                InputMedia::InputMediaPhotoExternal(value) => {
+                    (value.spoiler, value.ttl_seconds, false, None)
+                }
+                _ => unreachable!("matched photo input"),
+            };
+            let id = media
+                .photo
+                .and_then(|photo| album_photo_id(*photo))
+                .ok_or(TransferError::UnexpectedResponse)?;
+            let video = if live_photo {
+                Some(
+                    media
+                        .video
+                        .and_then(|document| registered_document_id(*document))
+                        .or_else(|| video.cloned())
+                        .ok_or(TransferError::UnexpectedResponse)?,
+                )
+            } else {
+                None
+            };
+            Ok(types::ctor::InputMediaPhoto {
+                spoiler,
+                live_photo,
+                id,
+                ttl_seconds,
+                video,
+            }
+            .into())
+        }
+        (
+            InputMedia::InputMediaUploadedDocument(_) | InputMedia::InputMediaDocumentExternal(_),
+            MessageMedia::MessageMediaDocument(media),
+        ) => {
+            let (spoiler, ttl_seconds, cover, video_timestamp) = match input {
+                InputMedia::InputMediaUploadedDocument(value) => (
+                    value.spoiler,
+                    value.ttl_seconds,
+                    value.video_cover.as_ref(),
+                    value.video_timestamp,
+                ),
+                InputMedia::InputMediaDocumentExternal(value) => (
+                    value.spoiler,
+                    value.ttl_seconds,
+                    value.video_cover.as_ref(),
+                    value.video_timestamp,
+                ),
+                _ => unreachable!("matched document input"),
+            };
+            let id = media
+                .document
+                .and_then(|document| registered_document_id(*document))
+                .ok_or(TransferError::UnexpectedResponse)?;
+            let video_cover = media
+                .video_cover
+                .and_then(|photo| album_photo_id(*photo))
+                .or_else(|| cover.cloned());
+            Ok(types::ctor::InputMediaDocument {
+                spoiler,
+                id,
+                video_cover,
+                video_timestamp,
+                ttl_seconds,
+                query: None,
+            }
+            .into())
+        }
+        _ => Err(TransferError::UnexpectedResponse),
+    }
+}
+
 pub struct MediaGroupItem {
     pub media: types::InputMedia,
     pub caption: String,
@@ -2259,6 +2996,126 @@ impl MediaGroupItem {
     }
 }
 
+/// Routing and delivery options for [`send_media_group_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct SendMediaGroupOptions {
+    /// Optional reply target or topic routing.
+    pub reply: Option<TextReply>,
+    /// Scheduled send date as a Unix timestamp in seconds.
+    pub schedule_date: Option<i32>,
+    /// Send without a notification sound.
+    pub silent: bool,
+    /// Request Telegram's protection against forwarding and saving.
+    pub protect_content: bool,
+    /// Place captions above the media where supported.
+    pub caption_above_media: bool,
+    /// Explicit sender identity for this request. Telegram checks eligibility.
+    pub send_as: Option<types::InputPeer>,
+    /// Animated message effect ID from Telegram's catalog, not a document ID.
+    pub effect: Option<i64>,
+}
+
+/// Send two to ten prepared media items as a reply, into a topic, or on a schedule.
+/// This helper does not upload media. Use each item's `entities` for caption formatting.
+/// Returns the IDs Telegram mapped to this request in input order. An item with
+/// no unambiguous mapping has `None` in its slot; this does not mean it failed
+/// and is not a reason to resend. A queued album's IDs are from the schedule queue.
+pub async fn send_media_group_with_options(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    items: Vec<MediaGroupItem>,
+    options: SendMediaGroupOptions,
+) -> Result<Vec<Option<i32>>, TransferError> {
+    if !(2..=10).contains(&items.len()) {
+        return Err(ClientError::InvalidArgument("media group requires two to ten items").into());
+    }
+    let request = media_group_request(peer, items, options)?;
+    let response = invoke_media_group(&client, &request).await?;
+    Ok(mapped_media_group_ids(&request.multi_media, &response))
+}
+
+fn media_group_request(
+    peer: types::InputPeer,
+    items: Vec<MediaGroupItem>,
+    options: SendMediaGroupOptions,
+) -> Result<functions::MessagesSendMultiMedia, ClientError> {
+    let reply_to = options.reply.map(text_reply_input).transpose()?.flatten();
+    let send_as = send_as_input(options.send_as)?;
+    let mut random_ids = HashSet::with_capacity(items.len());
+    Ok(functions::MessagesSendMultiMedia {
+        silent: options.silent,
+        background: false,
+        clear_draft: false,
+        noforwards: options.protect_content,
+        update_stickersets_order: false,
+        invert_media: options.caption_above_media,
+        allow_paid_floodskip: false,
+        peer: Box::new(peer),
+        reply_to: reply_to.map(Box::new),
+        multi_media: items
+            .into_iter()
+            .map(|item| {
+                let random_id = loop {
+                    let id = rand::random::<i64>();
+                    if id != 0 && random_ids.insert(id) {
+                        break id;
+                    }
+                };
+                types::ctor::InputSingleMedia {
+                    media: Box::new(item.media),
+                    random_id,
+                    message: item.caption,
+                    entities: item.entities,
+                }
+                .into()
+            })
+            .collect(),
+        schedule_date: options.schedule_date,
+        send_as,
+        quick_reply_shortcut: None,
+        effect: options.effect,
+        allow_paid_stars: None,
+    })
+}
+
+async fn invoke_media_group(
+    client: &Client,
+    request: &functions::MessagesSendMultiMedia,
+) -> Result<types::Updates, TransferError> {
+    Ok(client
+        .invoke(request, Duration::from_secs(30))
+        .await
+        .map_err(ClientError::from)?)
+}
+
+fn mapped_media_group_ids(
+    items: &[types::InputSingleMedia],
+    response: &types::Updates,
+) -> Vec<Option<i32>> {
+    let updates = match response {
+        types::Updates::Updates(value) => value.updates.as_slice(),
+        types::Updates::UpdatesCombined(value) => value.updates.as_slice(),
+        types::Updates::UpdateShort(value) => std::slice::from_ref(value.update.as_ref()),
+        _ => &[],
+    };
+    items
+        .iter()
+        .map(|item| {
+            let types::InputSingleMedia::InputSingleMedia(item) = item;
+            let mut ids = updates.iter().filter_map(|update| match update {
+                types::Update::UpdateMessageID(value)
+                    if value.random_id == item.random_id && value.id > 0 =>
+                {
+                    Some(value.id)
+                }
+                _ => None,
+            });
+            let id = ids.next()?;
+            ids.all(|other| other == id).then_some(id)
+        })
+        .collect()
+}
+
 pub async fn send_media_group(
     client: Arc<Client>,
     peer: types::InputPeer,
@@ -2267,39 +3124,8 @@ pub async fn send_media_group(
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let response: types::Updates = client
-        .invoke(
-            &functions::MessagesSendMultiMedia {
-                silent: false,
-                background: false,
-                clear_draft: false,
-                noforwards: false,
-                update_stickersets_order: false,
-                invert_media: false,
-                allow_paid_floodskip: false,
-                peer: Box::new(peer),
-                reply_to: None,
-                multi_media: items
-                    .into_iter()
-                    .map(|item| {
-                        types::InputSingleMedia::InputSingleMedia(types::ctor::InputSingleMedia {
-                            media: Box::new(item.media),
-                            random_id: rand::random(),
-                            message: item.caption,
-                            entities: item.entities,
-                        })
-                    })
-                    .collect(),
-                schedule_date: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                allow_paid_stars: None,
-            },
-            Duration::from_secs(30),
-        )
-        .await
-        .map_err(ClientError::from)?;
+    let request = media_group_request(peer, items, SendMediaGroupOptions::default())?;
+    let response = invoke_media_group(&client, &request).await?;
     let mut ids = Vec::new();
     let updates: &[types::Update] = match &response {
         types::Updates::Updates(value) => &value.updates,
@@ -2353,19 +3179,80 @@ pub async fn set_channel_photo(
         .invoke(
             &functions::ChannelsEditPhoto {
                 channel: Box::new(channel),
-                photo: Box::new(types::InputChatPhoto::InputChatUploadedPhoto(
-                    types::ctor::InputChatUploadedPhoto {
-                        file: Some(Box::new(uploaded.input_file)),
-                        video: None,
-                        video_start_ts: None,
-                        video_emoji_markup: None,
-                    },
-                )),
+                photo: Box::new(uploaded_chat_photo(uploaded)),
             },
             Duration::from_secs(30),
         )
         .await?;
     Ok(())
+}
+
+/// Build a static chat-photo constructor from an upload produced by
+/// [`upload_file`] or [`upload_bytes`]. The upload is moved without changing
+/// its file ID, name, part count, or checksum.
+pub fn uploaded_chat_photo(uploaded: UploadedFile) -> types::InputChatPhoto {
+    types::ctor::InputChatUploadedPhoto {
+        file: Some(Box::new(uploaded.input_file)),
+        video: None,
+        video_start_ts: None,
+        video_emoji_markup: None,
+    }
+    .into()
+}
+
+/// Build an animated chat-photo constructor from a square video upload.
+/// Telegram validates the codec, duration, dimensions, and optional frame
+/// timestamp. Use [`upload_file`] or [`upload_bytes`] first.
+pub fn uploaded_chat_video(
+    uploaded: UploadedFile,
+    video_start_timestamp: Option<f64>,
+) -> types::InputChatPhoto {
+    types::ctor::InputChatUploadedPhoto {
+        file: None,
+        video: Some(Box::new(uploaded.input_file)),
+        video_start_ts: video_start_timestamp,
+        video_emoji_markup: None,
+    }
+    .into()
+}
+
+/// Upload a local static photo and set it on a basic group, supergroup, or
+/// channel. For in-memory data, progress reporting, or explicit cancellation,
+/// use [`upload_bytes`] or the progress upload variants, build the media with
+/// [`uploaded_chat_photo`], and pass it to `photos::set_chat_photo`.
+pub async fn set_chat_photo_from_file(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    path: impl AsRef<Path>,
+    options: TransferOptions,
+) -> Result<types::Updates, TransferError> {
+    let path = path.as_ref();
+    let uploaded = upload_file(client.clone(), path, path_file_name(path), options).await?;
+    crate::methods::users::photos::set_chat_photo(client, peer, uploaded_chat_photo(uploaded))
+        .await
+        .map_err(TransferError::from)
+}
+
+/// Upload a local square video and set it as a chat's animated photo. The
+/// optional timestamp chooses the static preview frame and is passed to
+/// Telegram unchanged. Telegram validates video format and administrator
+/// permissions.
+pub async fn set_chat_video_from_file(
+    client: Arc<Client>,
+    peer: types::InputPeer,
+    path: impl AsRef<Path>,
+    video_start_timestamp: Option<f64>,
+    options: TransferOptions,
+) -> Result<types::Updates, TransferError> {
+    let path = path.as_ref();
+    let uploaded = upload_file(client.clone(), path, path_file_name(path), options).await?;
+    crate::methods::users::photos::set_chat_photo(
+        client,
+        peer,
+        uploaded_chat_video(uploaded, video_start_timestamp),
+    )
+    .await
+    .map_err(TransferError::from)
 }
 
 pub async fn download_sent_document(
@@ -2385,6 +3272,30 @@ pub async fn download_sent_document(
     .await
 }
 
+/// Download an extracted document with the progress behavior of
+/// [`download_file_with_progress`].
+pub async fn download_sent_document_with_progress(
+    client: Arc<Client>,
+    document: &SentDocument,
+    output: impl AsRef<Path>,
+    options: TransferOptions,
+    progress: impl FnMut(DownloadProgress) + Send,
+) -> Result<DownloadedFile, TransferError> {
+    download_file_with_progress(
+        DownloadSource {
+            client,
+            dc_id: document.dc_id,
+            location: document.location(),
+            refresh: None,
+        },
+        document.size,
+        output,
+        options,
+        progress,
+    )
+    .await
+}
+
 pub fn sent_document_input(document: &SentDocument) -> Option<types::InputDocument> {
     document.input_document()
 }
@@ -2393,6 +3304,470 @@ pub fn sent_document_input(document: &SentDocument) -> Option<types::InputDocume
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_photo_upload_constructors_choose_static_file_or_video() {
+        use types::ctor;
+        let file: types::InputFile = ctor::InputFileBig {
+            id: 6,
+            parts: 2,
+            name: "avatar.bin".into(),
+        }
+        .into();
+        let uploaded = UploadedFile {
+            input_file: file.clone(),
+            size: 600_000,
+            parts: 2,
+        };
+        let types::InputChatPhoto::InputChatUploadedPhoto(photo) =
+            uploaded_chat_photo(uploaded.clone())
+        else {
+            panic!("static upload must produce an uploaded chat photo");
+        };
+        assert_eq!(photo.file.as_deref(), Some(&file));
+        assert!(photo.video.is_none() && photo.video_start_ts.is_none());
+        assert!(photo.video_emoji_markup.is_none());
+
+        let types::InputChatPhoto::InputChatUploadedPhoto(video) =
+            uploaded_chat_video(uploaded, Some(1.25))
+        else {
+            panic!("video upload must produce an uploaded chat photo");
+        };
+        assert_eq!(video.video.as_deref(), Some(&file));
+        assert_eq!(video.video_start_ts, Some(1.25));
+        assert!(video.file.is_none() && video.video_emoji_markup.is_none());
+    }
+
+    #[test]
+    fn profile_audio_upload_registers_music_and_thumbnail_for_self() {
+        use crate::tl::{TlRead, TlWrite};
+        use types::ctor;
+        let file: types::InputFile = ctor::InputFileBig {
+            id: 4,
+            parts: 3,
+            name: "track.flac".into(),
+        }
+        .into();
+        let thumb: types::InputFile = ctor::InputFileBig {
+            id: 5,
+            parts: 1,
+            name: "cover.jpg".into(),
+        }
+        .into();
+        let options = ProfileAudioUploadOptions {
+            file_name: "Track.flac".into(),
+            mime_type: "audio/flac".into(),
+            duration: 180,
+            title: Some("Track".into()),
+            performer: Some("Artist".into()),
+            thumbnail: Some(UploadedFile {
+                input_file: thumb.clone(),
+                size: 20,
+                parts: 1,
+            }),
+        };
+        let bytes = profile_audio_upload_request(false, file.clone(), options.clone())
+            .unwrap()
+            .write_vec();
+        let mut body = bytes.as_slice();
+        let decoded = functions::MessagesUploadMedia::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        assert!(decoded.business_connection_id.is_none());
+        assert!(matches!(*decoded.peer, types::InputPeer::InputPeerSelf(_)));
+        let types::InputMedia::InputMediaUploadedDocument(media) = *decoded.media else {
+            panic!("expected uploaded document");
+        };
+        assert_eq!(*media.file, file);
+        assert_eq!(media.thumb.as_deref(), Some(&thumb));
+        assert_eq!(media.mime_type, "audio/flac");
+        assert!(!media.force_file);
+        assert_eq!(
+            media.attributes,
+            vec![
+                ctor::DocumentAttributeFilename {
+                    file_name: "Track.flac".into()
+                }
+                .into(),
+                ctor::DocumentAttributeAudio {
+                    voice: false,
+                    duration: 180,
+                    title: Some("Track".into()),
+                    performer: Some("Artist".into()),
+                    waveform: None
+                }
+                .into(),
+            ]
+        );
+        assert!(profile_audio_upload_request(true, file.clone(), options.clone()).is_err());
+        assert!(
+            profile_audio_upload_request(
+                false,
+                file,
+                ProfileAudioUploadOptions {
+                    duration: -1,
+                    ..options
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn profile_audio_registration_requires_a_document_and_preserves_its_reference() {
+        use types::ctor;
+        let reference = TlBytes(vec![0xff, 0, 0x80]);
+        let document = ctor::Document {
+            id: 9_000_000_001,
+            access_hash: -16,
+            file_reference: reference.clone(),
+            date: 3,
+            mime_type: "audio/flac".into(),
+            size: 80,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: vec![],
+        };
+        let media = |document| -> types::MessageMedia {
+            ctor::MessageMediaDocument {
+                nopremium: false,
+                spoiler: false,
+                video: false,
+                round: false,
+                voice: false,
+                document,
+                alt_documents: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            }
+            .into()
+        };
+        assert_eq!(
+            registered_profile_audio(media(Some(Box::new(document.into())))).unwrap(),
+            ctor::InputDocument {
+                id: 9_000_000_001,
+                access_hash: -16,
+                file_reference: reference
+            }
+            .into()
+        );
+        assert!(matches!(
+            registered_profile_audio(media(None)),
+            Err(TransferError::UnexpectedResponse)
+        ));
+        assert!(matches!(
+            registered_profile_audio(ctor::MessageMediaEmpty {}.into()),
+            Err(TransferError::UnexpectedResponse)
+        ));
+    }
+
+    #[test]
+    fn album_request_routes_once_and_preserves_each_caption() {
+        use types::ctor;
+        let peer: types::InputPeer = ctor::InputPeerChannel {
+            channel_id: 72,
+            access_hash: 16,
+        }
+        .into();
+        let sender: types::InputPeer = ctor::InputPeerSelf {}.into();
+        let media: types::InputMedia = ctor::InputMediaEmpty {}.into();
+        let bold: types::MessageEntity = ctor::MessageEntityBold {
+            offset: 0,
+            length: 3,
+        }
+        .into();
+        let req = media_group_request(
+            peer.clone(),
+            vec![
+                MediaGroupItem {
+                    media: media.clone(),
+                    caption: "one".into(),
+                    entities: Some(vec![bold.clone()]),
+                },
+                MediaGroupItem::new(media),
+            ],
+            SendMediaGroupOptions {
+                reply: Some(TextReply::Message {
+                    message_id: 9,
+                    forum_topic_id: Some(8),
+                    quote: None,
+                }),
+                schedule_date: Some(100),
+                silent: true,
+                protect_content: true,
+                caption_above_media: true,
+                send_as: Some(sender.clone()),
+                effect: Some(9_000_000_001),
+            },
+        )
+        .unwrap();
+        let bytes = crate::tl::TlWrite::write_vec(&req);
+        let mut body = bytes.as_slice();
+        let decoded: functions::MessagesSendMultiMedia =
+            crate::tl::TlRead::read_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        assert_eq!(decoded.effect, Some(9_000_000_001));
+        assert_eq!(*req.peer, peer);
+        assert_eq!(req.send_as.as_deref(), Some(&sender));
+        assert_eq!(req.schedule_date, Some(100));
+        assert!(req.silent && req.noforwards && req.invert_media);
+        assert!(
+            matches!(req.reply_to.as_deref(), Some(types::InputReplyTo::InputReplyToMessage(reply)) if (reply.reply_to_msg_id, reply.top_msg_id) == (9, Some(8)))
+        );
+        let [
+            types::InputSingleMedia::InputSingleMedia(first),
+            types::InputSingleMedia::InputSingleMedia(second),
+        ] = req.multi_media.as_slice()
+        else {
+            panic!("expected two items")
+        };
+        assert_eq!(first.message, "one");
+        assert_eq!(first.entities.as_deref(), Some(&[bold][..]));
+        assert!(second.message.is_empty() && second.entities.is_none());
+        assert_ne!(first.random_id, 0);
+        assert_ne!(second.random_id, 0);
+        assert_ne!(first.random_id, second.random_id);
+    }
+
+    #[test]
+    fn album_ids_follow_request_order_and_leave_missing_or_conflicting_slots_empty() {
+        use types::ctor;
+        let items = [1, 2, 3, 4].map(|random_id| {
+            ctor::InputSingleMedia {
+                media: Box::new(ctor::InputMediaEmpty {}.into()),
+                random_id,
+                message: String::new(),
+                entities: None,
+            }
+            .into()
+        });
+        let mapping = |random_id, id| ctor::UpdateMessageID { id, random_id }.into();
+        let response = ctor::Updates {
+            updates: vec![
+                mapping(4, 20),
+                mapping(9, 99),
+                mapping(2, 40),
+                mapping(2, 41),
+                mapping(1, 30),
+                mapping(4, 20),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 1,
+            seq: 1,
+        }
+        .into();
+        assert_eq!(
+            mapped_media_group_ids(&items, &response),
+            [Some(30), None, None, Some(20)]
+        );
+    }
+
+    #[test]
+    fn album_preparation_accepts_external_photo_and_preserves_the_reference() {
+        use types::ctor;
+        let peer: types::InputPeer = ctor::InputPeerChat { chat_id: 72 }.into();
+        let source: types::InputMedia = ctor::InputMediaPhotoExternal {
+            spoiler: true,
+            url: "https://example.com/photo.jpg".into(),
+            ttl_seconds: None,
+        }
+        .into();
+        let request = album_upload_request(peer.clone(), source.clone()).unwrap();
+        assert_eq!(*request.peer, peer);
+        assert_eq!(*request.media, source);
+        assert!(request.business_connection_id.is_none());
+        let reference = TlBytes(b"photo-reference".to_vec());
+        let photo = ctor::Photo {
+            has_stickers: false,
+            id: 81,
+            access_hash: -17,
+            file_reference: reference.clone(),
+            date: 3,
+            sizes: vec![],
+            video_sizes: None,
+            dc_id: 2,
+        };
+        let response = ctor::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(Box::new(photo.into())),
+            ttl_seconds: None,
+            video: None,
+        }
+        .into();
+        let result = prepared_album_media(&source, response).unwrap();
+        assert!(
+            matches!(result, types::InputMedia::InputMediaPhoto(value) if value.spoiler && matches!(&*value.id, types::InputPhoto::InputPhoto(id) if id.id == 81 && id.access_hash == -17 && id.file_reference == reference))
+        );
+    }
+
+    #[test]
+    fn album_preparation_preserves_live_photo_flag_and_video_together() {
+        use types::ctor;
+        let peer: types::InputPeer = ctor::InputPeerSelf {}.into();
+        let mut input = ctor::InputMediaUploadedPhoto {
+            spoiler: false,
+            live_photo: true,
+            file: Box::new(
+                ctor::InputFileBig {
+                    id: 6,
+                    parts: 1,
+                    name: "live.jpg".into(),
+                }
+                .into(),
+            ),
+            stickers: None,
+            ttl_seconds: None,
+            video: None,
+        };
+        assert!(album_upload_request(peer.clone(), input.clone().into()).is_err());
+        let video: types::InputDocument = ctor::InputDocument {
+            id: 70,
+            access_hash: 5,
+            file_reference: TlBytes(b"live-video".to_vec()),
+        }
+        .into();
+        input.video = Some(Box::new(video.clone()));
+        input.live_photo = false;
+        assert!(album_upload_request(peer.clone(), input.clone().into()).is_err());
+        input.live_photo = true;
+        let request = album_upload_request(peer, input.into()).unwrap();
+        let response = ctor::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(Box::new(
+                ctor::Photo {
+                    has_stickers: false,
+                    id: 82,
+                    access_hash: 5,
+                    file_reference: TlBytes(b"photo".to_vec()),
+                    date: 3,
+                    sizes: vec![],
+                    video_sizes: None,
+                    dc_id: 2,
+                }
+                .into(),
+            )),
+            ttl_seconds: None,
+            video: None,
+        }
+        .into();
+        let result = prepared_album_media(&request.media, response).unwrap();
+        assert!(
+            matches!(result, types::InputMedia::InputMediaPhoto(photo) if photo.live_photo && photo.video.as_deref() == Some(&video))
+        );
+    }
+
+    #[test]
+    fn album_preparation_preserves_document_options_and_refreshes_the_cover() {
+        use types::ctor;
+        let reference = TlBytes(b"document-reference".to_vec());
+        let cover_ref = TlBytes(b"new-cover".to_vec());
+        let source = ctor::InputMediaUploadedDocument {
+            nosound_video: false,
+            force_file: false,
+            spoiler: true,
+            file: Box::new(
+                ctor::InputFileBig {
+                    id: 4,
+                    parts: 1,
+                    name: "video.mp4".into(),
+                }
+                .into(),
+            ),
+            thumb: None,
+            mime_type: "video/mp4".into(),
+            attributes: vec![],
+            stickers: None,
+            video_cover: Some(Box::new(
+                ctor::InputPhoto {
+                    id: 69,
+                    access_hash: 8,
+                    file_reference: TlBytes(b"old-cover".to_vec()),
+                }
+                .into(),
+            )),
+            video_timestamp: Some(2),
+            ttl_seconds: None,
+        }
+        .into();
+        let document = ctor::Document {
+            id: 42,
+            access_hash: -16,
+            file_reference: reference.clone(),
+            date: 3,
+            mime_type: "video/mp4".into(),
+            size: 80,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: vec![],
+        };
+        let cover = ctor::Photo {
+            has_stickers: false,
+            id: 69,
+            access_hash: 8,
+            file_reference: cover_ref.clone(),
+            date: 3,
+            sizes: vec![],
+            video_sizes: None,
+            dc_id: 2,
+        };
+        let response = ctor::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: true,
+            round: false,
+            voice: false,
+            document: Some(Box::new(document.into())),
+            alt_documents: None,
+            video_cover: Some(Box::new(cover.into())),
+            video_timestamp: None,
+            ttl_seconds: None,
+        }
+        .into();
+        let result = prepared_album_media(&source, response).unwrap();
+        assert!(
+            matches!(result, types::InputMedia::InputMediaDocument(value) if value.spoiler && value.video_timestamp == Some(2) && matches!(&*value.id, types::InputDocument::InputDocument(id) if id.id == 42 && id.access_hash == -16 && id.file_reference == reference) && matches!(value.video_cover.as_deref(), Some(types::InputPhoto::InputPhoto(id)) if id.file_reference == cover_ref))
+        );
+    }
+
+    #[test]
+    fn album_preparation_rejects_unsupported_inputs_and_empty_responses() {
+        use types::ctor;
+        let source: types::InputMedia = ctor::InputMediaPhotoExternal {
+            spoiler: false,
+            url: "https://example.com/photo.jpg".into(),
+            ttl_seconds: None,
+        }
+        .into();
+        assert!(album_upload_request(ctor::InputPeerEmpty {}.into(), source.clone()).is_err());
+        assert!(
+            album_upload_request(
+                ctor::InputPeerSelf {}.into(),
+                ctor::InputMediaEmpty {}.into()
+            )
+            .is_err()
+        );
+        let response = ctor::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(Box::new(ctor::PhotoEmpty { id: 1 }.into())),
+            ttl_seconds: None,
+            video: None,
+        }
+        .into();
+        assert!(matches!(
+            prepared_album_media(&source, response),
+            Err(TransferError::UnexpectedResponse)
+        ));
+        assert!(matches!(
+            prepared_album_media(&source, ctor::MessageMediaEmpty {}.into()),
+            Err(TransferError::UnexpectedResponse)
+        ));
+    }
 
     fn regular(size_type: &str, size: i32) -> types::PhotoSize {
         types::PhotoSize::PhotoSize(types::ctor::PhotoSize {
@@ -2511,6 +3886,56 @@ mod tests {
         })
     }
 
+
+    #[test]
+    fn download_plan_validates_size_and_wire_geometry() {
+        for invalid in [0, 1, 1024, 3 * 4096, DOWNLOAD_CHUNK_SIZE * 2] {
+            assert!(DownloadPlan::new(17, 0, 17, invalid).is_err());
+        }
+        assert!(DownloadPlan::new(u64::MAX, 0, u64::MAX, DOWNLOAD_CHUNK_SIZE).is_err());
+        assert!(DownloadPlan::new(10, 5, 11, DOWNLOAD_CHUNK_SIZE).is_err());
+        assert!(DownloadPlan::new(10, 9, 5, DOWNLOAD_CHUNK_SIZE).is_err());
+        for chunk_size in [4096, 64 * 1024, 512 * 1024, DOWNLOAD_CHUNK_SIZE] {
+            let size = (DOWNLOAD_CHUNK_SIZE * 2 + 17) as u64;
+            let plan = DownloadPlan::new(size, 0, size, chunk_size).unwrap();
+            for job in plan.jobs() {
+                let offset = plan.offset(job);
+                let request = plan.request(document_location(10, "", 1), offset);
+                assert_eq!(request.offset as u64, offset);
+                assert_eq!(request.limit as usize, chunk_size);
+                let boundary = DOWNLOAD_CHUNK_SIZE as u64;
+                assert_eq!(
+                    offset / boundary,
+                    (offset + request.limit as u64 - 1) / boundary
+                );
+                assert!(!request.precise);
+                assert_eq!(request.cdn_supported, chunk_size == DOWNLOAD_CHUNK_SIZE);
+            }
+            let tail = plan.offset(plan.jobs().last().unwrap());
+            assert_eq!(plan.expected(tail), 17);
+            assert_eq!(
+                plan.request(document_location(10, "", 1), tail).limit as usize,
+                chunk_size
+            );
+        }
+    }
+
+    #[test]
+    fn download_plan_aligns_ranges_and_keeps_non_eof_reads_full() {
+        let plan = DownloadPlan::new(13000, 4099, 8193, 4096).unwrap();
+        let offsets: Vec<_> = plan.jobs().map(|job| plan.offset(job)).collect();
+        assert_eq!(offsets, [4096, 8192]);
+        assert_eq!(plan.expected(offsets[1]), 4096);
+        assert_eq!(
+            DownloadPlan::new(10, 7, 7, 4096).unwrap().chunk_count(),
+            0
+        );
+        assert_eq!(
+            DownloadPlan::new(0, 0, 0, 4096).unwrap().chunk_count(),
+            0
+        );
+    }
+
     #[test]
     fn same_download_identity_allows_reference_refresh_for_same_file_and_size() {
         let original = document_location(10, "x", 30);
@@ -2536,5 +3961,394 @@ mod tests {
             &photo_location(10, "x", 30),
             &document_location(10, "x", 31)
         ));
+    }
+}
+
+#[cfg(test)]
+mod upload_part_count_tests {
+    use super::*;
+
+    #[test]
+    fn upload_part_count_rejects_bad_options() {
+        assert!(matches!(
+            upload_part_count(0, UPLOAD_PART_SIZE),
+            Err(ClientError::InvalidArgument("cannot upload an empty file"))
+        ));
+        for part_size in [0, 1000, 3 * 1024, 768 * 1024] {
+            assert!(matches!(
+                upload_part_count(1, part_size),
+                Err(ClientError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn upload_part_count_counts_uneven_final_part_and_overflow() {
+        assert_eq!(
+            upload_part_count(UPLOAD_PART_SIZE as u64 + 1, 1024).expect("valid count"),
+            513
+        );
+        assert_eq!(
+            upload_part_count(i32::MAX as u64 * 1024, 1024).expect("maximum valid count"),
+            i32::MAX
+        );
+        assert!(matches!(
+            upload_part_count(i32::MAX as u64 * 1024 + 1, 1024),
+            Err(ClientError::InvalidArgument("upload requires too many parts"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn byte_upload_prepares_the_same_bytes_for_checksum_and_part_reads() {
+        let mut input = vec![b'a'; 1024];
+        input.extend_from_slice(b"tail");
+        let plan = UploadPlan::from_bytes(Bytes::from(input.clone()), 1024).unwrap();
+        assert_eq!(plan.size, 1028);
+        assert_eq!(plan.parts, 2);
+        assert_eq!(
+            plan.checksum.as_deref(),
+            Some("e387cb61a7594ceefebe6dca16f31449")
+        );
+        let mut reader = plan.source.open().await.unwrap();
+        assert_eq!(reader.read_part(0, 1024).await.unwrap().0, input[..1024]);
+        assert_eq!(reader.read_part(1024, 4).await.unwrap().0, b"tail");
+        assert_eq!(
+            reader.read_part(1024, 5).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn byte_upload_uses_the_small_file_checksum_only_through_the_cutoff() {
+        assert!(UploadPlan::from_bytes(Bytes::new(), UPLOAD_PART_SIZE).is_err());
+        let input = Bytes::from(vec![0u8; SMALL_UPLOAD_LIMIT as usize + 1]);
+        let small = UploadPlan::from_bytes(
+            input.slice(..SMALL_UPLOAD_LIMIT as usize),
+            UPLOAD_PART_SIZE,
+        )
+        .unwrap();
+        assert_eq!(small.parts, 20);
+        assert!(small.checksum.is_some());
+        let big = UploadPlan::from_bytes(input, UPLOAD_PART_SIZE).unwrap();
+        assert_eq!(big.parts, 21);
+        assert!(big.checksum.is_none());
+    }
+}
+
+#[cfg(test)]
+mod download_progress_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn download_progress_counts_only_validated_chunks_written_at_their_offsets() {
+        let (progress, updates) = watch::channel(0);
+        let mut output = std::io::Cursor::new(vec![0u8; 7]);
+        assert!(matches!(
+            write_download_chunk(&mut output, 0, 4, b"abc", Some(&progress)).await,
+            Err(TransferError::ShortChunk {
+                offset: 0,
+                expected: 4,
+                actual: 3
+            })
+        ));
+        assert_eq!(*updates.borrow(), 0);
+        assert_eq!(output.get_ref(), &[0; 7]);
+        write_download_chunk(&mut output, 4, 3, b"end", Some(&progress))
+            .await
+            .unwrap();
+        assert_eq!(*updates.borrow(), 3);
+        write_download_chunk(&mut output, 0, 4, b"head", Some(&progress))
+            .await
+            .unwrap();
+        assert_eq!(*updates.borrow(), 7);
+        assert_eq!(output.get_ref(), b"headend");
+    }
+
+    #[tokio::test]
+    async fn failed_download_write_does_not_report_the_chunk() {
+        let (progress, updates) = watch::channel(0);
+        let mut storage = [0u8; 2];
+        let mut output = std::io::Cursor::new(&mut storage[..]);
+        let result = write_download_chunk(&mut output, 0, 3, b"abc", Some(&progress)).await;
+        assert!(
+            matches!(result, Err(TransferError::Io(err)) if err.kind() == std::io::ErrorKind::WriteZero)
+        );
+        assert_eq!(*updates.borrow(), 0);
+    }
+}
+
+#[cfg(test)]
+mod download_stream_tests {
+    use super::*;
+    use futures::{FutureExt, StreamExt};
+    use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn stream_orders_chunks_before_reporting_successful_eof() {
+        let plan = DownloadPlan::new(4099, 0, 4099, 4096).unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        let mut workers = JoinSet::new();
+        let work = DownloadStreamWork::new(plan, 2);
+        workers.spawn(async move {
+            let (first, first_permits) = work.next(None, false).await.unwrap();
+            let (second, second_permits) = work.next(None, false).await.unwrap();
+            tx.send((second, b"end".to_vec(), second_permits))
+                .await
+                .unwrap();
+            tx.send((first, vec![1; 4096], first_permits))
+                .await
+                .unwrap();
+            Ok(())
+        });
+        let mut stream = start_download_stream(plan, workers, rx);
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![1; 4096]);
+        assert_eq!(stream.next().await.unwrap().unwrap(), b"end");
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ranged_stream_reports_missing_requested_bytes_after_a_valid_prefix() {
+        let plan = DownloadPlan::new(4100, 4090, 4098, 4096).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let mut workers = JoinSet::new();
+        let work = DownloadStreamWork::new(plan, 1);
+        workers.spawn(async move {
+            let (chunk, permits) = work.next(None, false).await.unwrap();
+            tx.send((chunk, vec![1; 4096], permits)).await.unwrap();
+            Ok(())
+        });
+        let mut stream = RangedDownloadStream {
+            inner: start_download_stream(plan, workers, rx),
+            skip: 4090,
+            remaining: 8,
+        };
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![1; 6]);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(TransferError::IncompleteDownload { remaining: 2 }))
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_head_bounds_reordering_without_a_shared_gate() {
+        let plan = DownloadPlan::new(12288, 0, 12288, 4096).unwrap();
+        let work = DownloadStreamWork::new(plan, 2);
+        let (tx, rx) = mpsc::channel(1);
+        let mut stream = start_download_stream(plan, JoinSet::new(), rx);
+        let (first, first_permits) = work.next(None, false).await.unwrap();
+        let (second, second_permits) = work.next(None, false).await.unwrap();
+        assert_eq!((first, second), (0, 1));
+        tx.send((second, vec![2; 4096], second_permits))
+            .await
+            .unwrap();
+        // Once the completion channel is empty, the later chunk is in the reorder buffer.
+        drop(tx.reserve().await.unwrap());
+        assert!(work.next(None, false).now_or_never().is_none());
+        tx.send((first, vec![1; 4096], first_permits))
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![1; 4096]);
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![2; 4096]);
+        let (third, third_permits) = work.next(None, false).await.unwrap();
+        assert_eq!(third, 2);
+        tx.send((third, vec![3; 4096], third_permits))
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![3; 4096]);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_releases_fetch_and_reorder_permits() {
+        let plan = DownloadPlan::new(12288, 0, 12288, 4096).unwrap();
+        let work = Arc::new(DownloadStreamWork::new(plan, 2));
+        let gate = MemoryGate::new(2, 1);
+        let (tx, rx) = mpsc::channel(1);
+        let (first, first_permits) = work.next(Some(&gate), false).await.unwrap();
+        let (second, second_permits) = work.next(Some(&gate), false).await.unwrap();
+        assert_eq!((first, second), (0, 1));
+        let mut workers = JoinSet::new();
+        workers.spawn(async move {
+            let _in_flight = first_permits;
+            std::future::pending::<Result<(), TransferError>>().await
+        });
+        let stream = start_download_stream(plan, workers, rx);
+        tx.send((second, vec![2; 4096], second_permits))
+            .await
+            .unwrap();
+        drop(tx.reserve().await.unwrap());
+        assert_eq!(gate.shared.available_permits(), 0);
+        assert_eq!(work.slots.available_permits(), 0);
+        drop(stream);
+        let local = work.slots.clone().acquire_many_owned(2);
+        let shared = gate.shared.clone().acquire_many_owned(2);
+        let (local, shared) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(local, shared)
+        })
+        .await
+        .unwrap();
+        assert!(local.is_ok() && shared.is_ok());
+    }
+
+    #[tokio::test]
+    async fn stream_preserves_worker_error_after_completion_channel_closes() {
+        let plan = DownloadPlan::new(1, 0, 1, 4096).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let mut workers = JoinSet::new();
+        workers.spawn(async move {
+            drop(tx);
+            tokio::task::yield_now().await;
+            Err(TransferError::FileReferenceExpired)
+        });
+        let mut stream = start_download_stream(plan, workers, rx);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(TransferError::FileReferenceExpired))
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_reports_worker_panic_and_aborts_a_blocked_sibling() {
+        let plan = DownloadPlan::new(4097, 0, 4097, 4096).unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        let (alive, dropped) = oneshot::channel::<()>();
+        let mut workers = JoinSet::new();
+        workers.spawn(async move {
+            let _keep_alive = (tx, alive);
+            std::future::pending::<Result<(), TransferError>>().await
+        });
+        workers.spawn(async { panic!("controlled download worker failure") });
+        let mut stream = start_download_stream(plan, workers, rx);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap(),
+            Some(Err(TransferError::Join))
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), dropped)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(stream.next().await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod upload_progress_tests {
+    use super::*;
+    use futures::FutureExt;
+    use tokio::sync::{Notify, oneshot};
+
+    #[tokio::test]
+    async fn upload_progress_counts_the_short_part_even_if_it_finishes_first() {
+        let (sender, receiver) = watch::channel(0);
+        let reported_tail = Arc::new(Notify::new());
+        let worker_signal = reported_tail.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            sender.send_modify(|bytes| *bytes += 4);
+            worker_signal.notified().await;
+            sender.send_modify(|bytes| *bytes += 1024);
+            Ok(())
+        });
+        let mut reports = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            report_transfer_progress(tasks, receiver, 1028, &mut |uploaded_bytes, total_bytes| {
+                reports.push((uploaded_bytes, total_bytes));
+                reported_tail.notify_one();
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reports, [(4, 1028), (1028, 1028)]);
+    }
+
+    #[tokio::test]
+    async fn upload_progress_never_reports_completion_when_a_worker_fails() {
+        let (sender, receiver) = watch::channel(0);
+        sender.send_replace(1024);
+        let (fail, failing) = oneshot::channel();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            failing.await.unwrap();
+            Err(TransferError::UploadRejected)
+        });
+        let mut callback = |_, _| panic!("must not report completion");
+        let mut upload = Box::pin(report_transfer_progress(tasks, receiver, 1024, &mut callback));
+        assert!(upload.as_mut().now_or_never().is_none());
+        fail.send(()).unwrap();
+        assert!(matches!(upload.await, Err(TransferError::UploadRejected)));
+    }
+
+    #[tokio::test]
+    async fn dropping_upload_progress_future_cancels_workers() {
+        let (_sender, receiver) = watch::channel(0);
+        let (completion, completed) = oneshot::channel::<()>();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _completion = completion;
+            std::future::pending::<Result<(), TransferError>>().await
+        });
+        let mut callback = |_, _| panic!("no acknowledgments");
+        let mut upload = Box::pin(report_transfer_progress(tasks, receiver, 1024, &mut callback));
+        assert!(upload.as_mut().now_or_never().is_none());
+        drop(upload);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), completed)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod download_retry_tests {
+    use super::*;
+
+    #[test]
+    fn retryable_session_error_unwraps_outcome_unknown_for_download_retry() {
+        let wrapped_timeout = SessionError::OutcomeUnknown {
+            source: Box::new(SessionError::Timeout),
+        };
+        assert!(retryable_session_error(&wrapped_timeout));
+
+        let wrapped_rpc = SessionError::OutcomeUnknown {
+            source: Box::new(SessionError::Rpc {
+                code: 400,
+                message: "BAD_REQUEST".into(),
+            }),
+        };
+        assert!(!retryable_session_error(&wrapped_rpc));
+
+        let wrapped_invalid = SessionError::OutcomeUnknown {
+            source: Box::new(SessionError::CryptoTaskFailed),
+        };
+        assert!(!retryable_session_error(&wrapped_invalid));
+    }
+
+    #[test]
+    fn transfer_flood_wait_keeps_unknown_420_but_not_malformed_known_prefix() {
+        let unknown = SessionError::Rpc {
+            code: 420,
+            message: "420".into(),
+        };
+        assert_eq!(flood_wait_seconds(&unknown), Some(1));
+        let malformed = SessionError::Rpc {
+            code: 420,
+            message: "FLOOD_WAIT_ABC".into(),
+        };
+        assert_eq!(flood_wait_seconds(&malformed), None);
+        let valid = SessionError::Rpc {
+            code: 420,
+            message: "FLOOD_PREMIUM_WAIT_6".into(),
+        };
+        assert_eq!(flood_wait_seconds(&valid), Some(6));
     }
 }

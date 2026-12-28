@@ -19,7 +19,7 @@
 //  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 
 use aes::Aes256;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit, array::Array};
 use num_bigint::BigUint;
 use num_traits::{Num, One, Zero};
 use rand::RngCore;
@@ -67,7 +67,7 @@ pub fn ige256_encrypt(data: &[u8], key: &[u8; 32], iv: &[u8; 32]) -> Result<Vec<
         let mut x = [0u8; 16];
         x.copy_from_slice(chunk);
         xor_into(&mut x, &iv1);
-        let mut block = GenericArray::clone_from_slice(&x);
+        let mut block = Array::from(x);
         cipher.encrypt_block(&mut block);
         let mut encrypted = [0u8; 16];
         encrypted.copy_from_slice(&block);
@@ -87,6 +87,31 @@ pub fn ige256_encrypt_inplace(
     if data.len() % 16 != 0 {
         return Err(CryptoError::InvalidLength);
     }
+    #[cfg(target_arch = "x86_64")]
+    if super::aesni::aesni_available() {
+        unsafe {
+            super::aesni::ige256_encrypt_inplace(data, key, iv);
+        }
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if super::aesarm::aes_hw_available() {
+        unsafe {
+            super::aesarm::ige256_encrypt_inplace(data, key, iv);
+        }
+        return Ok(());
+    }
+    ige256_encrypt_inplace_soft(data, key, iv)
+}
+
+/// Portable AES-256 IGE encryption, used when no hardware backend is
+/// available. Exposed within the crate so the intrinsics backend can be
+/// cross-checked against it.
+pub(crate) fn ige256_encrypt_inplace_soft(
+    data: &mut [u8],
+    key: &[u8; 32],
+    iv: &[u8; 32],
+) -> Result<(), CryptoError> {
     let cipher = Aes256::new_from_slice(key).map_err(|_| CryptoError::InvalidLength)?;
     let mut iv1 = [0u8; 16];
     let mut iv2 = [0u8; 16];
@@ -96,7 +121,7 @@ pub fn ige256_encrypt_inplace(
     for chunk in data.chunks_exact_mut(16) {
         let original = <[u8; 16]>::try_from(&chunk[..]).expect("block length");
         xor_into(chunk, &iv1);
-        let mut block = GenericArray::clone_from_slice(&chunk[..]);
+        let mut block = Array::try_from(&chunk[..]).expect("block length");
         cipher.encrypt_block(&mut block);
         chunk.copy_from_slice(&block);
         xor_into(chunk, &iv2);
@@ -122,7 +147,7 @@ pub fn ige256_decrypt(data: &[u8], key: &[u8; 32], iv: &[u8; 32]) -> Result<Vec<
         let mut x = [0u8; 16];
         x.copy_from_slice(chunk);
         xor_into(&mut x, &iv2);
-        let mut block = GenericArray::clone_from_slice(&x);
+        let mut block = Array::from(x);
         cipher.decrypt_block(&mut block);
         let mut plain = [0u8; 16];
         plain.copy_from_slice(&block);
@@ -142,6 +167,30 @@ pub fn ige256_decrypt_inplace(
     if data.len() % 16 != 0 {
         return Err(CryptoError::InvalidLength);
     }
+    #[cfg(target_arch = "x86_64")]
+    if super::aesni::aesni_available() {
+        unsafe {
+            super::aesni::ige256_decrypt_inplace(data, key, iv);
+        }
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if super::aesarm::aes_hw_available() {
+        unsafe {
+            super::aesarm::ige256_decrypt_inplace(data, key, iv);
+        }
+        return Ok(());
+    }
+    ige256_decrypt_inplace_soft(data, key, iv)
+}
+
+/// Portable AES-256 IGE decryption, used when no hardware backend is
+/// available.
+pub(crate) fn ige256_decrypt_inplace_soft(
+    data: &mut [u8],
+    key: &[u8; 32],
+    iv: &[u8; 32],
+) -> Result<(), CryptoError> {
     let cipher = Aes256::new_from_slice(key).map_err(|_| CryptoError::InvalidLength)?;
     let mut iv1 = [0u8; 16];
     let mut iv2 = [0u8; 16];
@@ -151,7 +200,7 @@ pub fn ige256_decrypt_inplace(
     for chunk in data.chunks_exact_mut(16) {
         let original = <[u8; 16]>::try_from(&chunk[..]).expect("block length");
         xor_into(chunk, &iv2);
-        let mut block = GenericArray::clone_from_slice(&chunk[..]);
+        let mut block = Array::try_from(&chunk[..]).expect("block length");
         cipher.decrypt_block(&mut block);
         chunk.copy_from_slice(&block);
         xor_into(chunk, &iv1);
@@ -173,7 +222,7 @@ pub struct Ctr256 {
 impl Ctr256 {
     pub fn new(key: &[u8; 32], iv: [u8; 16]) -> Self {
         let cipher = Aes256::new_from_slice(key).expect("validated key length");
-        let mut block = GenericArray::clone_from_slice(&iv);
+        let mut block = Array::from(iv);
         cipher.encrypt_block(&mut block);
         let mut chunk = [0u8; 16];
         chunk.copy_from_slice(&block);
@@ -186,16 +235,22 @@ impl Ctr256 {
     }
 
     pub fn apply(&mut self, data: &mut [u8]) {
-        for byte in data {
+        let mut pos = 0usize;
+        while pos < data.len() {
             if self.state == 16 {
                 self.increment_iv();
-                let mut block = GenericArray::clone_from_slice(&self.iv);
+                let mut block = Array::from(self.iv);
                 self.cipher.encrypt_block(&mut block);
                 self.chunk.copy_from_slice(&block);
                 self.state = 0;
             }
-            *byte ^= self.chunk[self.state];
-            self.state += 1;
+            let take = (16 - self.state).min(data.len() - pos);
+            xor_into(
+                &mut data[pos..pos + take],
+                &self.chunk[self.state..self.state + take],
+            );
+            self.state += take;
+            pos += take;
         }
     }
 

@@ -26,4 +26,33 @@ To upload and **send** a file to a chat, start with :doc:`../api/send-document`.
 
 Use ``auragram::transfers`` for upload, download, and range streams. ``TransferOptions`` controls worker count, part and chunk sizes, and timeout. A ``MemoryGate`` can bound in-flight download chunks across streams. Start with the defaults and tune against your process's actual memory use and Telegram limits.
 
+Download chunks default to 1 MiB. To use smaller chunks, set ``chunk_size``
+to a nonzero multiple of 4 KiB that evenly divides 1 MiB. Disk and stream
+workers use that size for the request and check the exact short tail at EOF.
+Smaller chunks download directly from the file's data center without CDN
+redirects; the default 1 MiB setting keeps CDN support.
+
+Full and ranged streams return an error if workers stop before producing all
+the requested bytes. Handle errors from the stream even after it has produced
+a valid prefix; an early end is not a successful download.
+
+Each stream bounds the combined fetch and reorder backlog by its worker count,
+with up to two additional chunks queued for the consumer (one for a single
+worker). ``MemoryGate`` can also limit the fetch and reorder backlog across
+streams.
+
+Use ``upload_file`` for a local path or ``upload_bytes`` for an in-memory buffer. Both return an ``UploadedFile`` without posting a message. You can then pass the handle to ``send_uploaded_document_to_with_caption`` or another ``send_uploaded_*`` helper. In-memory uploads share the source buffer across workers rather than making a full copy per worker.
+
+Use ``upload_file_with_progress`` or ``upload_bytes_with_progress`` to receive
+``UploadProgress`` snapshots. They count bytes acknowledged by Telegram, not
+bytes read or queued for sending. Callbacks run serially and may skip
+intermediate values. Only a successful upload reports the full size. Keep
+callbacks brief; cancel by dropping the upload future.
+
+Use ``download_file_with_progress`` with a ``DownloadSource`` (including a
+``DocumentRefresh`` when needed), or ``download_sent_document_with_progress``.
+Snapshots count validated bytes accepted by the output writers. Completion
+is reported only after the workers flush their writes; this is not an fsync.
+A failed or cancelled download may leave a partial output file.
+
 File references are scoped to the account that resolved them. Resolve locations separately for each account in a multi-source download. For channel media, supply ``DocumentRefresh`` on supported paths so an expired file reference can be refreshed without switching media.

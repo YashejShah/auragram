@@ -21,6 +21,7 @@
 //! Chat, folder, notification, statistics, and topic methods.
 
 pub mod channels;
+pub mod dialogs;
 pub mod folders;
 pub mod notifications;
 pub mod stats;

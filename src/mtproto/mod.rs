@@ -18,6 +18,10 @@
 //  You should have received a copy of the GNU Affero General Public License v3.0
 //  along with auragram.  If not, see <http://www.gnu.org/licenses/>.
 
+#[cfg(target_arch = "aarch64")]
+pub mod aesarm;
+#[cfg(target_arch = "x86_64")]
+mod aesni;
 pub mod auth;
 pub mod crypto;
 pub mod msg_id;
@@ -30,6 +34,6 @@ pub mod transport;
 pub use auth::{AuthKey, create_auth_key};
 pub use crypto::{Ctr256, ige256_decrypt, ige256_encrypt};
 pub use mtproto2::{PlainMessage, auth_key_id, pack_serialized, unpack};
-pub use reliable::ReliableSession;
+pub use reliable::{ReliableSession, RetryPolicy};
 pub use session::{Session, SessionError, SessionHandle};
 pub use transport::{ProxyConfig, TcpTransport, TransportMode};

@@ -30,6 +30,22 @@ use std::sync::Arc;
 pub type BoxedHandlerFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub type UpdateHandler = Arc<dyn Fn(UpdateContext) -> BoxedHandlerFuture + Send + Sync>;
 
+/// Controls which ordered handlers see the current update.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HandlerPropagation {
+    /// Skip the remaining handlers in this group and proceed to the next group.
+    #[default]
+    NextGroup,
+    /// Try the next handler in the current group, if any.
+    Continue,
+    /// Skip the remaining ordered handlers for this update.
+    Stop,
+}
+
+pub(crate) type GroupedHandlerFuture = Pin<Box<dyn Future<Output = HandlerPropagation> + Send>>;
+pub(crate) type GroupedUpdateHandler =
+    Arc<dyn Fn(UpdateContext) -> GroupedHandlerFuture + Send + Sync>;
+
 #[derive(Clone)]
 pub struct UpdateContext {
     pub client: Arc<Client>,

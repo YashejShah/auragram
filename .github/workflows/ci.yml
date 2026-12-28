@@ -22,7 +22,7 @@ name: Rust CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
@@ -35,7 +35,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            rust: '1.85.0'
+            rust: '1.89.0'
           - os: windows-latest
             rust: stable
     runs-on: ${{ matrix.os }}

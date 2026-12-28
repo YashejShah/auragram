@@ -24,16 +24,18 @@ use crate::storage::{PeerKind, Storage, StorageError, StoredUpdateState};
 use crate::mtproto::auth::{AuthKey, create_auth_key, create_auth_key_with_proxy};
 use crate::mtproto::mtproto2::auth_key_id;
 use crate::mtproto::session::SessionError;
-use crate::mtproto::{ProxyConfig, ReliableSession, TransportMode};
+use crate::mtproto::{ProxyConfig, ReliableSession, RetryPolicy, TransportMode};
 use crate::tl::generated::{functions, types};
 use crate::tl::primitives::TlBytes;
-use crate::tl::{TlObject, TlRead};
+use crate::tl::TlRead;
 use dashmap::DashMap;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+mod invoke;
 mod login;
 pub use login::{PhoneLogin, QrLogin, QrLoginPoll, QrLoginStart};
 
@@ -45,6 +47,8 @@ pub enum ClientError {
     Auth(#[from] crate::mtproto::auth::AuthError),
     #[error(transparent)]
     Tl(#[from] crate::tl::TlError),
+    #[error(transparent)]
+    Password(#[from] crate::password::PasswordError),
     #[error("unknown datacenter {0}")]
     UnknownDc(u8),
     #[error("unknown peer {0}")]
@@ -53,6 +57,32 @@ pub enum ClientError {
     UnexpectedResponse,
     #[error("invalid argument: {0}")]
     InvalidArgument(&'static str),
+    #[error("update recovery required: {0}")]
+    UpdateGap(&'static str),
+    #[error("update recovery incomplete: {0}")]
+    UpdateRecoveryIncomplete(&'static str),
+    #[error("update recovery made no checkpoint progress after {attempts} retries: {source}")]
+    UpdateRecoveryStalled {
+        attempts: u8,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error("message views recorded, but marking history read failed: {source}")]
+    MessageViewsReadFailed {
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error("channel {channel_id} needs update recovery")]
+    ChannelUpdateGap { channel_id: i64 },
+    #[error("channel {channel_id} update recovery incomplete: {reason}")]
+    ChannelRecoveryIncomplete {
+        channel_id: i64,
+        reason: &'static str,
+    },
+    #[error("update handler task failed")]
+    UpdateHandlerFailed,
+    #[error("a dispatcher is already running or recovering for this client")]
+    UpdateDispatcherBusy,
     #[error(transparent)]
     Storage(#[from] crate::storage::StorageError),
 }
@@ -61,6 +91,7 @@ impl ClientError {
     pub fn rpc_error(&self) -> Option<(i32, &str)> {
         match self {
             Self::Session(SessionError::Rpc { code, message }) => Some((*code, message)),
+            Self::MessageViewsReadFailed { source } => source.rpc_error(),
             _ => None,
         }
     }
@@ -147,8 +178,11 @@ pub struct Client {
     media_pool_activity: DashMap<i32, std::time::Instant>,
     cdn_auth_keys: DashMap<i32, AuthKey>,
     media_pool_lock: Mutex<()>,
+    pub(crate) update_dispatch_lock: Mutex<()>,
     configured_endpoints: StdMutex<Vec<ConfiguredEndpoint>>,
     flood_wait_until: DashMap<String, i64>,
+    rpc_flood_wait_seconds: AtomicU64,
+    phone_lookup_until: Mutex<Option<tokio::time::Instant>>,
     storage: Arc<Storage>,
 }
 
@@ -278,8 +312,11 @@ impl Client {
             media_pool_activity: DashMap::new(),
             cdn_auth_keys: DashMap::new(),
             media_pool_lock: Mutex::new(()),
+            update_dispatch_lock: Mutex::new(()),
             configured_endpoints: StdMutex::new(Vec::new()),
             flood_wait_until: DashMap::new(),
+            rpc_flood_wait_seconds: AtomicU64::new(10),
+            phone_lookup_until: Mutex::new(None),
             storage,
         }
     }
@@ -466,39 +503,20 @@ impl Client {
         self.storage.save_update_state(state)
     }
 
-    /// Persist a live checkpoint monotonically after its handler completes.
-    /// Recovery checkpoints are durable after recovered handlers complete; this
-    /// does not guarantee the absence of update gaps.
-    pub(crate) fn advance_stored_update_pts(
+    pub(crate) fn channel_update_pts(&self, channel_id: i64) -> Result<Option<i32>, StorageError> {
+        self.storage.channel_update_pts(channel_id)
+    }
+
+    pub(crate) fn advance_channel_update_pts(
         &self,
+        channel_id: i64,
         pts: i32,
-        date: i32,
     ) -> Result<(), StorageError> {
-        self.storage.advance_update_pts(pts, date)
+        self.storage.advance_channel_update_pts(channel_id, pts)
     }
 
     pub fn primary(&self) -> Arc<ReliableSession> {
         self.primary.clone()
-    }
-
-    pub async fn invoke<Q, R>(&self, query: &Q, timeout: Duration) -> Result<R, ClientError>
-    where
-        Q: TlObject + Sync,
-        R: TlRead,
-    {
-        Ok(self.primary.invoke::<Q, R>(query, timeout).await?)
-    }
-
-    pub async fn invoke_serialized(
-        &self,
-        body: &[u8],
-        content_related: bool,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, ClientError> {
-        Ok(self
-            .primary
-            .invoke_serialized(body, content_related, timeout)
-            .await?)
     }
 
     pub async fn export_authorization(&self, dc_id: i32) -> Result<(i64, Vec<u8>), ClientError> {
@@ -659,17 +677,21 @@ impl Client {
             types::MessagesDialogs::MessagesDialogsSlice(value) => (value.chats, value.users),
             types::MessagesDialogs::MessagesDialogsNotModified(_) => (Vec::new(), Vec::new()),
         };
-        self.persist_chats(&chats)?;
-        self.persist_users(&users)?;
+        Self::persist_chats(&self.storage, &chats)?;
+        Self::persist_users(&self.storage, &users)?;
         Ok(self.storage.peer_count()?)
     }
 
-    fn persist_users(&self, users: &[types::User]) -> Result<(), StorageError> {
+    fn persist_users(storage: &Storage, users: &[types::User]) -> Result<(), StorageError> {
         for chunk in users.chunks(128) {
-            self.storage.save_peers(chunk.iter().filter_map(|user| {
+            storage.save_peers(chunk.iter().filter_map(|user| {
                 let types::User::User(value) = user else {
                     return None;
                 };
+                // A min user can carry a context-bound hash and a partial name.
+                if value.min {
+                    return None;
+                }
                 let first = value.first_name.clone().unwrap_or_default();
                 let last = value.last_name.clone().unwrap_or_default();
                 let display_name = if first.is_empty() {
@@ -691,10 +713,10 @@ impl Client {
         Ok(())
     }
 
-    fn persist_chats(&self, chats: &[types::Chat]) -> Result<(), StorageError> {
+    fn persist_chats(storage: &Storage, chats: &[types::Chat]) -> Result<(), StorageError> {
         for chunk in chats.chunks(128) {
-            self.storage.save_peers(chunk.iter().filter_map(|chat| match chat {
-                types::Chat::Channel(value) => value
+            storage.save_peers(chunk.iter().filter_map(|chat| match chat {
+                types::Chat::Channel(value) if !value.min => value
                     .access_hash
                     .map(|access_hash| (PeerKind::Channel, value.id, Some(access_hash), None)),
                 types::Chat::ChannelForbidden(value) => Some((
@@ -716,8 +738,9 @@ impl Client {
     /// Cache access hashes learned from dialogs, updates and message responses.
     /// Persistence is best effort so an already successful Telegram operation is
     /// never reported as failed because of a local cache error.
+    /// Partial (`min`) users do not enter the general-purpose peer cache.
     pub fn cache_users(&self, users: &[types::User]) {
-        if let Err(error) = self.persist_users(users) {
+        if let Err(error) = Self::persist_users(&self.storage, users) {
             tracing::warn!(%error, "could not persist users");
         }
     }
@@ -732,8 +755,9 @@ impl Client {
             })
     }
 
+    /// Cache chat access hashes, excluding partial (`min`) channels.
     pub fn cache_chats(&self, chats: &[types::Chat]) {
-        if let Err(error) = self.persist_chats(chats) {
+        if let Err(error) = Self::persist_chats(&self.storage, chats) {
             tracing::warn!(%error, "could not persist chats");
         }
     }
@@ -787,10 +811,6 @@ impl Client {
         self.input_peer_of_kind(PeerKind::Group, group_id)
     }
 
-    /// Subscribe to raw TL update objects received on the primary session.
-    /// Bytes contain one complete TL object and can be decoded with
-    /// [`Client::decode_update`]. Applications that need custom filtering or
-    /// backpressure can consume the broadcast receiver directly.
     /// Wake the server-side update delivery machine for this session.
     /// Telegram may otherwise keep a freshly connected MTProto session idle
     /// until updates.getState is invoked once.
@@ -801,12 +821,20 @@ impl Client {
         Ok(())
     }
 
+    /// Subscribe to raw TL update objects received on the primary session.
+    /// Bytes contain one complete TL object and can be decoded with
+    /// [`Client::decode_update`]. Applications that need custom filtering or
+    /// backpressure can consume the broadcast receiver directly.
     pub async fn subscribe_updates(
         &self,
     ) -> Result<tokio::sync::broadcast::Receiver<Vec<u8>>, ClientError> {
         Ok(self.primary.session().await?.subscribe_updates())
     }
 
+    /// Decode the next individual update from a raw receiver, skipping lagged
+    /// broadcast notifications. This lossy low-level convenience API does not
+    /// perform gap recovery; [`Dispatcher`](crate::Dispatcher) uses the raw
+    /// receiver directly for that reason.
     pub async fn next_update(
         &self,
         receiver: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
@@ -822,6 +850,10 @@ impl Client {
         }
     }
 
+    /// Decode the next updates envelope from a raw receiver, skipping lagged
+    /// broadcast notifications. This lossy low-level convenience API does not
+    /// perform gap recovery; [`Dispatcher`](crate::Dispatcher) uses the raw
+    /// receiver directly for that reason.
     pub async fn next_updates(
         &self,
         receiver: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
@@ -837,21 +869,29 @@ impl Client {
         }
     }
 
-    /// Decode a complete incoming updates envelope, cache its access hashes,
-    /// and return the contained individual updates.
-    pub fn decode_updates(&self, body: &[u8]) -> Result<Vec<types::Update>, ClientError> {
+    pub(crate) fn decode_update_envelope(&self, body: &[u8]) -> Result<types::Updates, ClientError> {
         let mut cur = body;
-        match types::Updates::read_body(&mut cur)? {
+        let envelope = types::Updates::read_body(&mut cur)?;
+        match &envelope {
             types::Updates::Updates(value) => {
                 self.cache_users(&value.users);
                 self.cache_chats(&value.chats);
-                Ok(value.updates)
             }
             types::Updates::UpdatesCombined(value) => {
                 self.cache_users(&value.users);
                 self.cache_chats(&value.chats);
-                Ok(value.updates)
             }
+            _ => {}
+        }
+        Ok(envelope)
+    }
+
+    /// Decode a complete incoming updates envelope, cache its access hashes,
+    /// and return the contained individual updates.
+    pub fn decode_updates(&self, body: &[u8]) -> Result<Vec<types::Update>, ClientError> {
+        match self.decode_update_envelope(body)? {
+            types::Updates::Updates(value) => Ok(value.updates),
+            types::Updates::UpdatesCombined(value) => Ok(value.updates),
             types::Updates::UpdateShort(value) => Ok(vec![*value.update]),
             value => Ok(expand_short_update(value, self.stored.user_id as i64)
                 .into_iter()
@@ -1137,7 +1177,11 @@ impl Client {
             },
         };
         let config = session
-            .invoke::<_, types::Config>(&query, Duration::from_secs(15))
+            .invoke_with_retry::<_, types::Config>(
+                &query,
+                Duration::from_secs(15),
+                RetryPolicy::RetrySafe,
+            )
             .await?;
         let types::Config::Config(value) = &config;
         let endpoints = value
@@ -1206,6 +1250,65 @@ impl Client {
 mod tests {
     use super::*;
     use crate::tl::TlWrite;
+
+    fn peer_user(id: i64, hash: i64, name: &str, min: bool) -> types::User {
+        let flags = 0b11u32 | (u32::from(min) << 20); // access_hash, first_name, min
+        let mut body = Vec::new();
+        flags.write_body(&mut body);
+        0u32.write_body(&mut body); // flags2
+        id.write_body(&mut body);
+        hash.write_body(&mut body);
+        name.to_owned().write_body(&mut body);
+        types::User::User(types::ctor::User::read_body(&mut body.as_slice()).unwrap())
+    }
+
+    fn peer_channel(id: i64, hash: i64, min: bool) -> types::Chat {
+        let flags = (1u32 << 13) | (u32::from(min) << 12); // access_hash, min
+        let mut body = Vec::new();
+        flags.write_body(&mut body);
+        0u32.write_body(&mut body); // flags2
+        id.write_body(&mut body);
+        hash.write_body(&mut body);
+        "Channel".to_owned().write_body(&mut body);
+        types::ChatPhoto::ChatPhotoEmpty(types::ctor::ChatPhotoEmpty {}).write_body(&mut body);
+        0i32.write_body(&mut body); // date
+        types::Chat::Channel(types::ctor::Channel::read_body(&mut body.as_slice()).unwrap())
+    }
+
+    #[test]
+    fn partial_users_cannot_replace_or_create_cache_entries() {
+        let storage = Storage::in_memory().unwrap();
+        Client::persist_users(&storage, &[peer_user(42, 100, "Full Name", false)]).unwrap();
+        Client::persist_users(&storage, &[
+            peer_user(42, 999, "Partial", true),
+            peer_user(43, 888, "Only Partial", true),
+        ]).unwrap();
+        assert_eq!(storage.peer(PeerKind::User, 42).unwrap(), Some(100));
+        assert_eq!(storage.user_display_name(42).unwrap().as_deref(), Some("Full Name"));
+        assert_eq!(storage.peer(PeerKind::User, 43).unwrap(), None);
+        assert_eq!(storage.user_display_name(43).unwrap(), None);
+        Client::persist_users(&storage, &[peer_user(42, 200, "Updated Name", false)]).unwrap();
+        assert_eq!(storage.peer(PeerKind::User, 42).unwrap(), Some(200));
+        assert_eq!(storage.user_display_name(42).unwrap().as_deref(), Some("Updated Name"));
+    }
+
+    #[test]
+    fn partial_channels_cannot_replace_or_create_cache_entries() {
+        let storage = Storage::in_memory().unwrap();
+        Client::persist_chats(&storage, &[
+            peer_channel(42, 100, false),
+            types::Chat::ChatForbidden(types::ctor::ChatForbidden { id: 42, title: "Group".into() }),
+        ]).unwrap();
+        Client::persist_chats(&storage, &[
+            peer_channel(42, 999, true),
+            peer_channel(43, 888, true),
+        ]).unwrap();
+        assert_eq!(storage.peer(PeerKind::Channel, 42).unwrap(), Some(100));
+        assert_eq!(storage.peer(PeerKind::Channel, 43).unwrap(), None);
+        assert_eq!(storage.peer(PeerKind::Group, 42).unwrap(), Some(0));
+        Client::persist_chats(&storage, &[peer_channel(43, 300, false)]).unwrap();
+        assert_eq!(storage.peer(PeerKind::Channel, 43).unwrap(), Some(300));
+    }
 
     fn round_trip(envelope: types::Updates) -> types::Updates {
         let bytes = envelope.write_vec();

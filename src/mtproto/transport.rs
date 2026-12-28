@@ -80,6 +80,19 @@ fn invalid_proxy(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
 
+fn abridged_header(size: usize) -> Result<([u8; 4], usize), TransportError> {
+    if size == 0 || size % 4 != 0 || size > MAX_FRAME_SIZE - 4 {
+        return Err(TransportError::InvalidFrameSize(size as i64));
+    }
+    let length = size / 4;
+    if length <= 126 {
+        Ok(([length as u8, 0, 0, 0], 1))
+    } else {
+        let bytes = (length as u32).to_le_bytes();
+        Ok(([0x7f, bytes[0], bytes[1], bytes[2]], 4))
+    }
+}
+
 async fn connect_proxy_stream(
     proxy: &ProxyConfig,
     target_host: &str,
@@ -299,16 +312,10 @@ impl TcpTransportWriter {
     pub async fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
         match self.mode {
             TransportMode::Abridged => {
-                let length = data.len() / 4;
-                if length <= 126 {
-                    self.writer.write_all(&[length as u8]).await?;
-                } else {
-                    let mut header = Vec::with_capacity(4);
-                    header.push(0x7f);
-                    header.extend_from_slice(&(length as u32).to_le_bytes()[..3]);
-                    self.writer.write_all(&header).await?;
-                }
+                let (header, header_len) = abridged_header(data.len())?;
+                self.writer.write_all(&header[..header_len]).await?;
                 self.writer.write_all(data).await?;
+                self.writer.flush().await?;
             }
             TransportMode::Intermediate => {
                 if data.len() > MAX_FRAME_SIZE {
@@ -318,10 +325,24 @@ impl TcpTransportWriter {
                     .write_all(&(data.len() as i32).to_le_bytes())
                     .await?;
                 self.writer.write_all(data).await?;
+                self.writer.flush().await?;
             }
         }
+        Ok(())
+    }
+
+    /// Write a frame whose transport header is already baked into the buffer
+    /// (Intermediate mode with the length prefix at offset zero). This is the
+    /// zero-copy fast path used by the session send pipeline.
+    pub async fn send_preframed(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        debug_assert!(self.mode == TransportMode::Intermediate);
+        self.writer.write_all(frame).await?;
         self.writer.flush().await?;
         Ok(())
+    }
+
+    pub fn mode(&self) -> TransportMode {
+        self.mode.clone()
     }
 }
 
@@ -342,8 +363,8 @@ impl TcpTransportReader {
                 if frame_size > MAX_FRAME_SIZE {
                     return Err(TransportError::InvalidFrameSize(frame_size as i64));
                 }
-                let mut data = vec![0u8; frame_size];
-                self.read_exact_or_closed(&mut data).await?;
+                let mut data = Vec::with_capacity(frame_size);
+                self.read_full_or_closed(&mut data, frame_size).await?;
                 Ok(data)
             }
             TransportMode::Intermediate => {
@@ -353,8 +374,9 @@ impl TcpTransportReader {
                 if !(0..=MAX_FRAME_SIZE as i64).contains(&frame_size) {
                     return Err(TransportError::InvalidFrameSize(frame_size));
                 }
-                let mut data = vec![0u8; frame_size as usize];
-                self.read_exact_or_closed(&mut data).await?;
+                let mut data = Vec::with_capacity(frame_size as usize);
+                self.read_full_or_closed(&mut data, frame_size as usize)
+                    .await?;
                 Ok(data)
             }
         }
@@ -367,6 +389,133 @@ impl TcpTransportReader {
                 Err(TransportError::Closed)
             }
             Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Fill `buf` up to `target` bytes using its spare capacity. Unlike
+    /// `vec![0; n]` + `read_exact`, this never memsets large frame buffers
+    /// that the socket is about to overwrite anyway.
+    async fn read_full_or_closed(
+        &mut self,
+        buf: &mut Vec<u8>,
+        target: usize,
+    ) -> Result<(), TransportError> {
+        use tokio::io::AsyncReadExt as _;
+        while buf.len() < target {
+            match self.reader.read_buf(buf).await {
+                Ok(0) => return Err(TransportError::Closed),
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(TransportError::Closed);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TcpTransportReader {
+    /// Convert into the buffered frame reader used by the pipelined session
+    /// dispatch loop.
+    pub fn into_frame_reader(self) -> FrameReader {
+        FrameReader::new(self.reader, self.mode)
+    }
+}
+
+/// Cancellation-safe buffered frame reader. Bytes are pulled from the
+/// socket with single `read_buf` calls into one growable buffer and complete
+/// frames are split out of it without copying, so a reader task can race
+/// fills against other work inside `select!` without ever losing partially
+/// consumed frame bytes the way `read_exact` would.
+pub struct FrameReader {
+    reader: OwnedReadHalf,
+    mode: TransportMode,
+    buf: bytes::BytesMut,
+}
+
+impl FrameReader {
+    pub fn new(reader: OwnedReadHalf, mode: TransportMode) -> Self {
+        Self {
+            reader,
+            mode,
+            buf: bytes::BytesMut::with_capacity(64 * 1024),
+        }
+    }
+
+    /// Pull whatever the socket has ready right now into the buffer. This is
+    /// a single read operation: dropping the future before completion cannot
+    /// consume bytes, which is what makes it safe to use inside `select!`.
+    pub async fn fill(&mut self) -> Result<usize, TransportError> {
+        use tokio::io::AsyncReadExt as _;
+        match self.reader.read_buf(&mut self.buf).await {
+            Ok(0) => Err(TransportError::Closed),
+            Ok(n) => Ok(n),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(TransportError::Closed)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn frame_layout(&self) -> Option<Result<(usize, usize), TransportError>> {
+        match self.mode {
+            TransportMode::Intermediate => {
+                if self.buf.len() < 4 {
+                    return None;
+                }
+                let size = i32::from_le_bytes(self.buf[..4].try_into().unwrap()) as i64;
+                if !(0..=MAX_FRAME_SIZE as i64).contains(&size) {
+                    return Some(Err(TransportError::InvalidFrameSize(size)));
+                }
+                let total = 4 + size as usize;
+                if self.buf.len() < total {
+                    return None;
+                }
+                Some(Ok((4, size as usize)))
+            }
+            TransportMode::Abridged => {
+                if self.buf.is_empty() {
+                    return None;
+                }
+                let first = self.buf[0];
+                let (header, units) = if first == 0x7f {
+                    if self.buf.len() < 4 {
+                        return None;
+                    }
+                    (
+                        4,
+                        u32::from_le_bytes([self.buf[1], self.buf[2], self.buf[3], 0]) as usize,
+                    )
+                } else {
+                    (1, first as usize)
+                };
+                let size = units * 4;
+                if size > MAX_FRAME_SIZE {
+                    return Some(Err(TransportError::InvalidFrameSize(size as i64)));
+                }
+                let total = header + size;
+                if self.buf.len() < total {
+                    return None;
+                }
+                Some(Ok((header, size)))
+            }
+        }
+    }
+
+    /// Split out the next complete frame if enough bytes have arrived. The
+    /// returned buffer is an independent mutable view disjoint from what
+    /// stays behind, so decryption can run in place on it.
+    pub fn try_extract(&mut self) -> Option<Result<bytes::BytesMut, TransportError>> {
+        let layout = self.frame_layout();
+        match layout {
+            None => None,
+            Some(Err(err)) => Some(Err(err)),
+            Some(Ok((header, size))) => {
+                use bytes::Buf as _;
+                self.buf.advance(header);
+                Some(Ok(self.buf.split_to(size)))
+            }
         }
     }
 }
@@ -404,5 +553,32 @@ mod tests {
             assert!(!debug.contains("fixture-user"));
             assert!(!debug.contains("fixture-password"));
         }
+    }
+
+    #[test]
+    fn abridged_header_rejects_unsendable_local_frames() {
+        for size in [0, 5, MAX_FRAME_SIZE] {
+            assert!(matches!(
+                abridged_header(size),
+                Err(TransportError::InvalidFrameSize(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn abridged_header_encodes_short_extended_and_largest_lengths() {
+        assert_eq!(
+            abridged_header(504).expect("short header"),
+            ([126, 0, 0, 0], 1)
+        );
+        assert_eq!(
+            abridged_header(508).expect("extended header"),
+            ([0x7f, 127, 0, 0], 4)
+        );
+        let largest = MAX_FRAME_SIZE - 4;
+        assert_eq!(
+            abridged_header(largest).expect("largest valid abridged frame"),
+            ([0x7f, 0xff, 0xff, 0xff], 4)
+        );
     }
 }
