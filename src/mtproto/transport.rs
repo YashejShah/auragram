@@ -93,6 +93,22 @@ fn abridged_header(size: usize) -> Result<([u8; 4], usize), TransportError> {
     }
 }
 
+/// Number of bytes a preframed buffer reserves in front of its payload.
+pub(crate) const PREFRAME_RESERVED: usize = 4;
+
+/// Place the Abridged header directly in front of the payload of a preframed
+/// buffer and return the offset where the wire frame starts. A one-byte
+/// header sits in the last reserved byte; the four-byte form fills them all.
+pub(crate) fn abridged_prefix_in_place(frame: &mut [u8]) -> Result<usize, TransportError> {
+    let Some(payload_len) = frame.len().checked_sub(PREFRAME_RESERVED) else {
+        return Err(TransportError::InvalidFrameSize(frame.len() as i64));
+    };
+    let (header, header_len) = abridged_header(payload_len)?;
+    let start = PREFRAME_RESERVED - header_len;
+    frame[start..PREFRAME_RESERVED].copy_from_slice(&header[..header_len]);
+    Ok(start)
+}
+
 async fn connect_proxy_stream(
     proxy: &ProxyConfig,
     target_host: &str,
@@ -341,6 +357,18 @@ impl TcpTransportWriter {
         Ok(())
     }
 
+    /// Write an Abridged frame from a buffer that keeps four spare bytes in
+    /// front of the payload. The length header is written into that spare
+    /// room so header and payload leave in one write. With `TCP_NODELAY` set,
+    /// two separate writes would put the one-byte header in its own segment.
+    pub async fn send_abridged_preframed(&mut self, frame: &mut [u8]) -> Result<(), TransportError> {
+        debug_assert!(self.mode == TransportMode::Abridged);
+        let start = abridged_prefix_in_place(frame)?;
+        self.writer.write_all(&frame[start..]).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
     pub fn mode(&self) -> TransportMode {
         self.mode.clone()
     }
@@ -552,6 +580,79 @@ mod tests {
             assert!(debug.contains(port));
             assert!(!debug.contains("fixture-user"));
             assert!(!debug.contains("fixture-password"));
+        }
+    }
+
+    #[test]
+    fn abridged_prefix_fills_the_reserved_bytes_for_both_header_forms() {
+        let mut short = vec![0xaa; PREFRAME_RESERVED + 8];
+        assert_eq!(abridged_prefix_in_place(&mut short).expect("short frame"), 3);
+        assert_eq!(short[3], 2);
+        assert!(short[4..].iter().all(|byte| *byte == 0xaa));
+
+        let mut long = vec![0xaa; PREFRAME_RESERVED + 508];
+        assert_eq!(abridged_prefix_in_place(&mut long).expect("long frame"), 0);
+        assert_eq!(&long[..4], &[0x7f, 127, 0, 0]);
+        assert!(long[4..].iter().all(|byte| *byte == 0xaa));
+
+        // Too short to hold the reserve, an empty payload, and a payload that
+        // is not a multiple of four bytes are all refused.
+        for len in [3, PREFRAME_RESERVED, PREFRAME_RESERVED + 5] {
+            assert!(matches!(
+                abridged_prefix_in_place(&mut vec![0u8; len]),
+                Err(TransportError::InvalidFrameSize(_))
+            ));
+        }
+    }
+
+    async fn abridged_pair() -> (TcpTransport, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let connect = tokio::spawn(async move {
+            TcpTransport::connect("127.0.0.1", port, TransportMode::Abridged).await
+        });
+        let (socket, _) = listener.accept().await.expect("accept loopback connection");
+        let transport = connect
+            .await
+            .expect("join loopback connect")
+            .expect("connect loopback transport");
+        (transport, socket)
+    }
+
+    #[tokio::test]
+    async fn preframed_abridged_send_puts_the_same_bytes_on_the_wire() {
+        for payload_len in [8usize, 504, 508, 4096] {
+            let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+            let header_len = if payload_len / 4 <= 126 { 1 } else { 4 };
+            let wire_len = 1 + header_len + payload_len;
+
+            let (transport, mut plain_socket) = abridged_pair().await;
+            let (_reader, mut writer) = transport.into_split();
+            writer.send(&payload).await.expect("two-step send");
+            let mut expected = vec![0u8; wire_len];
+            plain_socket
+                .read_exact(&mut expected)
+                .await
+                .expect("read two-step frame");
+
+            let (transport, mut preframed_socket) = abridged_pair().await;
+            let (_reader, mut writer) = transport.into_split();
+            let mut frame = vec![0u8; PREFRAME_RESERVED];
+            frame.extend_from_slice(&payload);
+            writer
+                .send_abridged_preframed(&mut frame)
+                .await
+                .expect("preframed send");
+            let mut actual = vec![0u8; wire_len];
+            preframed_socket
+                .read_exact(&mut actual)
+                .await
+                .expect("read preframed frame");
+
+            assert_eq!(actual, expected, "payload of {payload_len} bytes");
+            assert_eq!(actual[0], 0xef);
         }
     }
 

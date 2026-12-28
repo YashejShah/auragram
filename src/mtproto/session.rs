@@ -750,7 +750,7 @@ async fn drain_write_pipe(
             return Ok(());
         }
         let (_, slot) = pipe.slots.pop_first().expect("head slot exists");
-        let WriteSlot::Ready { frame, .. } = slot else {
+        let WriteSlot::Ready { mut frame, .. } = slot else {
             unreachable!("head slot checked as ready");
         };
         // TCP does not expose how much of an interrupted frame reached the
@@ -762,7 +762,7 @@ async fn drain_write_pipe(
         let send = if pipe.intermediate {
             tokio::time::timeout(timeout, pipe.writer.send_preframed(&frame)).await
         } else {
-            tokio::time::timeout(timeout, pipe.writer.send(&frame[4..])).await
+            tokio::time::timeout(timeout, pipe.writer.send_abridged_preframed(&mut frame)).await
         };
         match send {
             Ok(Ok(())) => {}
