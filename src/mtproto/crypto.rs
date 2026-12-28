@@ -214,6 +214,11 @@ pub(crate) fn ige256_decrypt_inplace_soft(
 #[derive(Clone)]
 pub struct Ctr256 {
     cipher: Aes256,
+    // Same key on the AES-NI backend when the CPU has it. CDN downloads run
+    // every chunk through this cipher, so it uses the hardware path the IGE
+    // routines already rely on rather than the portable block function.
+    #[cfg(target_arch = "x86_64")]
+    hardware: Option<super::aesni::Aes256Ni>,
     iv: [u8; 16],
     state: usize,
     chunk: [u8; 16],
@@ -221,17 +226,38 @@ pub struct Ctr256 {
 
 impl Ctr256 {
     pub fn new(key: &[u8; 32], iv: [u8; 16]) -> Self {
+        Self::with_backend(key, iv, true)
+    }
+
+    fn with_backend(key: &[u8; 32], iv: [u8; 16], allow_hardware: bool) -> Self {
         let cipher = Aes256::new_from_slice(key).expect("validated key length");
-        let mut block = Array::from(iv);
-        cipher.encrypt_block(&mut block);
-        let mut chunk = [0u8; 16];
-        chunk.copy_from_slice(&block);
-        Self {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = allow_hardware;
+        let mut ctr = Self {
             cipher,
+            #[cfg(target_arch = "x86_64")]
+            hardware: (allow_hardware && super::aesni::aesni_available())
+                .then(|| super::aesni::Aes256Ni::new(key)),
             iv,
             state: 0,
-            chunk,
+            chunk: [0u8; 16],
+        };
+        ctr.chunk = ctr.keystream_block();
+        ctr
+    }
+
+    /// Encrypt the current counter value into one block of keystream.
+    fn keystream_block(&self) -> [u8; 16] {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(hardware) = &self.hardware {
+            let mut block = self.iv;
+            // The backend is only constructed after the runtime AES check.
+            unsafe { hardware.encrypt_block(&mut block) };
+            return block;
         }
+        let mut block = Array::from(self.iv);
+        self.cipher.encrypt_block(&mut block);
+        block.into()
     }
 
     pub fn apply(&mut self, data: &mut [u8]) {
@@ -239,9 +265,7 @@ impl Ctr256 {
         while pos < data.len() {
             if self.state == 16 {
                 self.increment_iv();
-                let mut block = Array::from(self.iv);
-                self.cipher.encrypt_block(&mut block);
-                self.chunk.copy_from_slice(&block);
+                self.chunk = self.keystream_block();
                 self.state = 0;
             }
             let take = (16 - self.state).min(data.len() - pos);
@@ -500,6 +524,58 @@ mod tests {
         let mut dec = Ctr256::new(&key, iv);
         dec.apply(&mut data);
         assert_eq!(data, original);
+    }
+
+    fn hex16(text: &str) -> [u8; 16] {
+        hex::decode(text).expect("hex").try_into().expect("16 bytes")
+    }
+
+    #[test]
+    fn ctr_matches_the_nist_aes256_vectors() {
+        // NIST SP 800-38A, F.5.5 CTR-AES256.Encrypt, first two blocks.
+        let key: [u8; 32] =
+            hex::decode("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes");
+        let counter = hex16("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&hex16("601ec313775789a5b7a7f504bbf3d228"));
+        expected.extend_from_slice(&hex16("f443e3ca4d62b59aca84e990cacaf5c5"));
+        for allow_hardware in [true, false] {
+            let mut data = Vec::new();
+            data.extend_from_slice(&hex16("6bc1bee22e409f96e93d7e117393172a"));
+            data.extend_from_slice(&hex16("ae2d8a571e03ac9c9eb76fac45af8e51"));
+            Ctr256::with_backend(&key, counter, allow_hardware).apply(&mut data);
+            assert_eq!(data, expected, "hardware allowed: {allow_hardware}");
+        }
+    }
+
+    #[test]
+    fn ctr_hardware_and_portable_backends_agree_across_uneven_calls() {
+        let key = random_bytes::<32>();
+        // A counter about to carry through its low bytes.
+        let mut iv = random_bytes::<16>();
+        iv[13..].copy_from_slice(&[0xff, 0xff, 0xfd]);
+        let original: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 253) as u8).collect();
+
+        let mut portable = original.clone();
+        Ctr256::with_backend(&key, iv, false).apply(&mut portable);
+
+        // Feed the other instance in pieces that do not line up with blocks.
+        let mut pieced = original.clone();
+        let mut cipher = Ctr256::new(&key, iv);
+        let mut rest = pieced.as_mut_slice();
+        for size in [1usize, 15, 16, 17, 31, 64, 1000].into_iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let (head, tail) = rest.split_at_mut(size.min(rest.len()));
+            cipher.apply(head);
+            rest = tail;
+        }
+        assert_eq!(pieced, portable);
+        assert_ne!(pieced, original);
     }
 
     #[test]
