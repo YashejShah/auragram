@@ -1301,9 +1301,18 @@ impl Dispatcher {
                             Ok(())
                         },
                     )?;
-                    self.client
-                        .storage()
-                        .save_checkpoint(account_cursor, &channel_cursors)?;
+                    // redb commits end in an fsync; run the write on the
+                    // blocking pool so the live loop is never parked behind
+                    // disk latency. Completion is still awaited, so the
+                    // durability semantics are unchanged — and even if a
+                    // crash interleaves writes, cursor merges are monotonic
+                    // and replay deduplicates, so ordering cannot corrupt.
+                    let storage = self.client.storage_arc();
+                    tokio::task::spawn_blocking(move || {
+                        storage.save_checkpoint(account_cursor, &channel_cursors)
+                    })
+                    .await
+                    .map_err(|_| ClientError::UpdateGap("checkpoint writer panicked"))??;
                     budget.account_committed(before, committed);
                     if !finished_channels.is_empty() {
                         budget.checkpoint_progressed();

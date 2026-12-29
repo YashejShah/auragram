@@ -513,6 +513,10 @@ impl Client {
         &self.storage
     }
 
+    pub(crate) fn storage_arc(&self) -> Arc<Storage> {
+        Arc::clone(&self.storage)
+    }
+
     pub fn load_stored_update_state(&self) -> Result<Option<StoredUpdateState>, StorageError> {
         self.storage.update_state()
     }
