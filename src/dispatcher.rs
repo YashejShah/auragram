@@ -49,6 +49,13 @@ const MAX_GAP_RECOVERY_RETRIES: u8 = 5;
 /// it asks Telegram for the difference on its own.
 const QUIET_RECOVERY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+/// How long an out-of-order envelope is held for the missing sequence to
+/// arrive before giving up and reconciling through getDifference. Envelopes
+/// often arrive slightly out of order and the gap closes by itself within a
+/// fraction of a second; a full recovery round costs a resubscribe plus
+/// difference requests, so a short grace is much cheaper.
+const SEQ_GAP_GRACE: Duration = Duration::from_millis(500);
+
 #[derive(Default)]
 struct GapRecoveryBudget {
     retries: u8,
@@ -258,6 +265,18 @@ fn classify_sequence(prior: i32, start: i32, end: i32) -> Result<SequenceClass, 
         return Err(ClientError::UpdateGap("missing update sequence"));
     }
     Ok(SequenceClass::Contiguous)
+}
+
+/// The sequence window an envelope carries, for gap buffering. Short-form
+/// envelopes carry no sequence and are never buffered.
+fn envelope_seq_window(envelope: &types::Updates) -> Option<(i32, i32)> {
+    match envelope {
+        types::Updates::Updates(value) if value.seq > 0 => Some((value.seq, value.seq)),
+        types::Updates::UpdatesCombined(value) if value.seq_start > 0 => {
+            Some((value.seq_start, value.seq))
+        }
+        _ => None,
+    }
 }
 
 fn plan_envelope(
@@ -1234,8 +1253,23 @@ impl Dispatcher {
         let mut received_channels = HashMap::new();
         let mut pending = PendingEnvelopes::new();
         let mut quiet_until = tokio::time::Instant::now() + QUIET_RECOVERY_INTERVAL;
+        // Out-of-order sequenced envelopes awaiting their missing predecessor,
+        // sorted by sequence start so a gap-filler is replayed first.
+        let mut gap_buffer: Vec<types::Updates> = Vec::new();
+        let mut gap_deadline: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
+                _ = async {
+                    if let Some(deadline) = gap_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    // The grace window closed without the missing sequence
+                    // arriving; reconcile the way an immediate gap always did.
+                    return Err(ClientError::UpdateGap("missing update sequence"));
+                }
                 // The server can stop pushing updates to a connection that is
                 // otherwise healthy, and nothing on the wire reports it. After
                 // a long silence, ask for the difference the same way startup
@@ -1285,6 +1319,69 @@ impl Dispatcher {
                         Ok(body) => {
                             quiet_until = tokio::time::Instant::now() + QUIET_RECOVERY_INTERVAL;
                             let envelope = self.client.decode_update_envelope(&body)?;
+                            // Sequence gaps often close by themselves: envelopes
+                            // travel parallel paths and arrive slightly out of
+                            // order. Hold an out-of-order envelope for a short
+                            // grace instead of paying a full recovery round.
+                            if let Some((start, _)) = envelope_seq_window(&envelope) {
+                                if start > received.seq + 1 {
+                                    let pos = gap_buffer
+                                        .iter()
+                                        .position(|buffered| {
+                                            envelope_seq_window(buffered)
+                                                .map(|(s, _)| s > start)
+                                                .unwrap_or(false)
+                                        })
+                                        .unwrap_or(gap_buffer.len());
+                                    gap_buffer.insert(pos, envelope);
+                                    if gap_deadline.is_none() {
+                                        gap_deadline = Some(tokio::time::Instant::now() + SEQ_GAP_GRACE);
+                                    }
+                                    continue;
+                                }
+                            }
+                            if !gap_buffer.is_empty() {
+                                // A contiguous envelope arrived; replay the
+                                // buffer in order behind it, draining whatever
+                                // is now contiguous.
+                                let pos = gap_buffer
+                                    .iter()
+                                    .position(|buffered| {
+                                        envelope_seq_window(buffered)
+                                            .map(|(s, _)| s > envelope_seq_window(&envelope).map(|(s, _)| s).unwrap_or(0))
+                                            .unwrap_or(false)
+                                    })
+                                    .unwrap_or(gap_buffer.len());
+                                gap_buffer.insert(pos, envelope);
+                                while let Some(head) = gap_buffer.first() {
+                                    let contiguous = envelope_seq_window(head)
+                                        .map(|(start, _)| start <= received.seq + 1)
+                                        .unwrap_or(true);
+                                    if !contiguous {
+                                        break;
+                                    }
+                                    let head = gap_buffer.remove(0);
+                                    let (updates, account_next) = plan_envelope(
+                                        head,
+                                        self.client.stored().user_id as i64,
+                                        received,
+                                    )?;
+                                    let (updates, channels) =
+                                        self.stage_live_channels(updates, &mut received_channels)?;
+                                    let next = EnvelopeCheckpoint {
+                                        account: account_next,
+                                        channels,
+                                    };
+                                    if !updates.is_empty() || next.account != received || !next.channels.is_empty() {
+                                        received = next.account;
+                                        queue_pending(&mut pending, self, updates, next);
+                                    }
+                                }
+                                if gap_buffer.is_empty() {
+                                    gap_deadline = None;
+                                }
+                                continue;
+                            }
                             let (updates, account_next) = plan_envelope(
                                 envelope,
                                 self.client.stored().user_id as i64,
