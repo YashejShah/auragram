@@ -526,6 +526,52 @@ impl Session {
         }
     }
 
+    /// Invoke a request whose body is written straight into the frame
+    /// plaintext instead of being serialized first and copied in. The writer
+    /// must be reproducible: it can run once per retry attempt, always
+    /// producing identical bytes. This is the zero-copy path for large
+    /// request bodies such as upload parts — the only remaining copy of the
+    /// payload is the unavoidable one into the frame itself.
+    pub async fn invoke_writer_bytes<F>(
+        &self,
+        body_len_hint: usize,
+        write_body: F,
+        content_related: bool,
+        timeout: Duration,
+    ) -> Result<bytes::Bytes, SessionError>
+    where
+        F: Fn(&mut Vec<u8>) + Send + Sync,
+    {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let mut bad_salt_retries = 0u8;
+        let mut bad_msg_retries = 0u8;
+        loop {
+            match send_frame_request(
+                &self.inner,
+                &write_body,
+                body_len_hint,
+                content_related,
+                true,
+                timeout,
+            )
+            .await?
+            {
+                Some(Err(SessionError::BadServerSalt)) if bad_salt_retries < 4 => {
+                    bad_salt_retries += 1;
+                }
+                Some(Err(SessionError::BadMsgNotification(code)))
+                    if (16..=17).contains(&code) && bad_msg_retries < 2 =>
+                {
+                    bad_msg_retries += 1;
+                }
+                Some(result) => return result,
+                None => return Err(SessionError::ConnectionLost),
+            }
+        }
+    }
+
     pub async fn send_unawaited<Q: TlObject + Sync>(&self, query: &Q) -> Result<(), SessionError> {
         let body = query.object_vec();
         send_body(

@@ -443,23 +443,23 @@ async fn upload_prepared(
                 let remaining = size - offset;
                 let len = remaining.min(part_size as u64) as usize;
                 let bytes = reader.read_part(offset, len).await?;
-                let query = if is_big {
-                    functions::UploadSaveBigFilePart {
-                        file_id,
-                        file_part: part,
-                        file_total_parts: parts,
-                        bytes,
+                // Serialize straight into the frame plaintext: the payload is
+                // copied exactly once, instead of object_vec + Arc + frame.
+                let wire_len = upload_part_wire_len(is_big, bytes.0.len());
+                let write_part = move |out: &mut Vec<u8>| {
+                    if is_big {
+                        out.extend_from_slice(&0xde7b673du32.to_le_bytes());
+                        out.extend_from_slice(&file_id.to_le_bytes());
+                        out.extend_from_slice(&part.to_le_bytes());
+                        out.extend_from_slice(&parts.to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&0xb304a621u32.to_le_bytes());
+                        out.extend_from_slice(&file_id.to_le_bytes());
+                        out.extend_from_slice(&part.to_le_bytes());
                     }
-                    .object_vec()
-                } else {
-                    functions::UploadSaveFilePart {
-                        file_id,
-                        file_part: part,
-                        bytes,
-                    }
-                    .object_vec()
+                    crate::tl::primitives::write_bytes_payload(&bytes.0, out);
                 };
-                if !invoke_bool_with_retries(&client, &session, Arc::from(query), len, timeout)
+                if !invoke_bool_writer_with_retries(&client, &session, wire_len, write_part, len, timeout)
                     .await?
                 {
                     return Err(TransferError::UploadRejected);
@@ -537,13 +537,29 @@ async fn report_transfer_progress(
     Ok(())
 }
 
-async fn invoke_bool_with_retries(
+/// Exact wire length of an upload-part request body, constructor included.
+fn upload_part_wire_len(is_big: bool, payload_len: usize) -> usize {
+    let fixed = 4 + 8 + 4 + if is_big { 4 } else { 0 };
+    let len_len = if payload_len <= 253 { 1 } else { 4 };
+    let payload_total = len_len + payload_len;
+    let padding = (4 - payload_total % 4) % 4;
+    fixed + payload_total + padding
+}
+
+/// Invoke one boolean RPC through the upload worker retry policy. The request body is
+/// written straight into each attempt's frame, so a 512 KiB part is copied
+/// exactly once per attempt rather than three times.
+async fn invoke_bool_writer_with_retries<F>(
     client: &Arc<Client>,
     session: &crate::mtproto::ReliableSession,
-    body: Arc<[u8]>,
+    wire_len: usize,
+    write_body: F,
     payload_len: usize,
     timeout: Duration,
-) -> Result<bool, TransferError> {
+) -> Result<bool, TransferError>
+where
+    F: Fn(&mut Vec<u8>) + Send + Sync,
+{
     let pacer = client.bot_upload_pacer.as_ref();
     let mut flood_retries = 0u32;
     loop {
@@ -552,11 +568,11 @@ async fn invoke_bool_with_retries(
             pacer.acquire(payload_len).await;
         }
         match session
-            .invoke_serialized_arc_with_retry(body.clone(), true, timeout, RetryPolicy::RetrySafe)
+            .invoke_writer_with_retry(wire_len, &write_body, true, timeout, RetryPolicy::RetrySafe)
             .await
         {
             Ok(result) => {
-                let mut cur = result.as_slice();
+                let mut cur: &[u8] = result.as_ref();
                 return Ok(<bool as crate::tl::TlRead>::read_body(&mut cur)?);
             }
             Err(err) => {
@@ -3988,6 +4004,57 @@ mod tests {
 }
 
 #[cfg(test)]
+mod upload_wire_tests {
+    // The hand-written frame serialization must be byte-identical to the
+    // generated object serialization it replaces.
+    #[test]
+    fn writer_matches_generated_serialization_for_both_part_requests() {
+        use crate::tl::TlObject;
+        use crate::tl::primitives::TlBytes;
+        for len in [0usize, 10, 253, 254, 1024, 512 * 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            for is_big in [true, false] {
+                let (file_id, file_part, file_total_parts) = (-7i64, 3i32, 9i32);
+                let bytes = TlBytes(payload.clone());
+                let reference = if is_big {
+                    crate::functions::UploadSaveBigFilePart {
+                        file_id,
+                        file_part,
+                        file_total_parts,
+                        bytes: bytes.clone(),
+                    }
+                    .object_vec()
+                } else {
+                    crate::functions::UploadSaveFilePart {
+                        file_id,
+                        file_part,
+                        bytes: bytes.clone(),
+                    }
+                    .object_vec()
+                };
+                let mut written = Vec::new();
+                if is_big {
+                    written.extend_from_slice(&0xde7b673du32.to_le_bytes());
+                    written.extend_from_slice(&file_id.to_le_bytes());
+                    written.extend_from_slice(&file_part.to_le_bytes());
+                    written.extend_from_slice(&file_total_parts.to_le_bytes());
+                } else {
+                    written.extend_from_slice(&0xb304a621u32.to_le_bytes());
+                    written.extend_from_slice(&file_id.to_le_bytes());
+                    written.extend_from_slice(&file_part.to_le_bytes());
+                }
+                crate::tl::primitives::write_bytes_payload(&bytes.0, &mut written);
+                assert_eq!(written, reference, "is_big={is_big} len={len}");
+                assert_eq!(
+                    super::upload_part_wire_len(is_big, len),
+                    reference.len(),
+                    "wire len is_big={is_big} len={len}"
+                );
+            }
+        }
+    }
+}
+
 mod upload_part_count_tests {
     use super::*;
 

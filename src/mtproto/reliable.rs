@@ -258,6 +258,69 @@ impl ReliableSession {
             .map(|body| body.to_vec())
     }
 
+    /// Retry behavior of [`Self::invoke_bytes_with_retry`] for requests
+    /// written straight into the frame: see
+    /// [`crate::mtproto::Session::invoke_writer_bytes`]. The writer runs once
+    /// per attempt and must always produce identical bytes.
+    pub async fn invoke_writer_with_retry<F>(
+        &self,
+        body_len_hint: usize,
+        write_body: F,
+        content_related: bool,
+        timeout: Duration,
+        retry: RetryPolicy,
+    ) -> Result<bytes::Bytes, SessionError>
+    where
+        F: Fn(&mut Vec<u8>) + Send + Sync,
+    {
+        let mut attempts = 0u8;
+        let mut ambiguous = None;
+        loop {
+            let generation = self.generation.load(Ordering::Relaxed);
+            let session = match self.current_session().await {
+                Some(session) if !session.is_closed() => session,
+                _ => {
+                    if let Err(error) = self.reconnect(generation).await {
+                        return Err(terminal_error(error, ambiguous));
+                    }
+                    match self.current_session().await {
+                        Some(session) => session,
+                        None => {
+                            return Err(terminal_error(SessionError::Closed, ambiguous));
+                        }
+                    }
+                }
+            };
+            match session
+                .invoke_writer_bytes(body_len_hint, &write_body, content_related, timeout)
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(error) => match RetryAction::decide(retry, &error, attempts) {
+                    RetryAction::Return => return Err(terminal_error(error, ambiguous)),
+                    RetryAction::OutcomeUnknown => {
+                        return Err(SessionError::OutcomeUnknown {
+                            source: Box::new(error),
+                        });
+                    }
+                    action => {
+                        if ambiguous.is_none() {
+                            ambiguous = Some(error);
+                        }
+                        let backoff = Duration::from_millis(100u64 << attempts.min(4));
+                        attempts += 1;
+                        tokio::time::sleep(backoff).await;
+                        if action == RetryAction::Reconnect {
+                            if let Err(error) = self.reconnect(generation).await {
+                                return Err(terminal_error(error, ambiguous));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
     /// Same retry behavior as [`Self::invoke_serialized_arc_with_retry`], with
     /// the response returned as a view into the receive buffer rather than
     /// copied out of it.
