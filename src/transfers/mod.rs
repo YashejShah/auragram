@@ -395,6 +395,15 @@ async fn upload_prepared(
         parts,
         checksum,
     } = plan;
+    // Telegram hard-limits bot uploads to 4000 big-file parts, and parts
+    // larger than 512 KiB get the connection dropped, so there is no part
+    // geometry that pushes a bot past 4000 x 512 KiB. Fail fast with a clear
+    // error instead of dying with FILE_PARTS_INVALID mid-transfer.
+    if client.stored().is_bot && checksum.is_none() && parts > 4000 {
+        return Err(TransferError::Client(ClientError::InvalidArgument(
+            "file exceeds the bot upload ceiling: Telegram limits bots to 4000 parts of at most 512 KiB (2 GiB total)",
+        )));
+    }
     let is_big = checksum.is_none();
     let part_size = options.part_size;
     let file_id = rand::random::<i64>();
