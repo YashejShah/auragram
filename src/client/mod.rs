@@ -187,8 +187,16 @@ pub struct Client {
     rpc_flood_wait_seconds: AtomicU64,
     phone_lookup_until: Mutex<Option<tokio::time::Instant>>,
     usernames: usernames::UsernameCache,
+    // Access hashes in front of storage: they are immutable for a given
+    // account/peer pair, so a hit never goes stale. redb read transactions
+    // are cheap but not free, and input_peer can open three per lookup.
+    access_hashes: dashmap::DashMap<(u8, i64), i64>,
     storage: Arc<Storage>,
 }
+
+/// Bound on cached access hashes per client. Eviction is wholesale rather
+/// than per-entry; the hot set of any real application is far smaller.
+const ACCESS_HASH_CACHE_CAP: usize = 8192;
 
 /// Expand Telegram's compact private/group message envelopes into the full
 /// message update shape consumed by dispatchers. Compact updates do not carry
@@ -323,6 +331,7 @@ impl Client {
             rpc_flood_wait_seconds: AtomicU64::new(10),
             phone_lookup_until: Mutex::new(None),
             usernames: usernames::UsernameCache::default(),
+            access_hashes: dashmap::DashMap::new(),
             storage,
         }
     }
@@ -347,6 +356,7 @@ impl Client {
         };
         let primary = reliable_connect(endpoint.0, endpoint.1, key, params.proxy.as_ref()).await?;
         let client = Arc::new(Self::with_primary(storage, stored, params, primary));
+        client.start_default_media_pool_reaper();
         client.initialize_session(&client.primary).await?;
         client.storage.save_session(client.stored())?;
         Ok(client)
@@ -450,6 +460,7 @@ impl Client {
             is_bot: true,
         };
         let client = Arc::new(Self::with_primary(storage.clone(), bootstrap, params, session));
+        client.start_default_media_pool_reaper();
         client.initialize_session(&client.primary).await?;
 
         let authorization: types::AuthAuthorization = client
@@ -484,6 +495,7 @@ impl Client {
             client.params.clone(),
             client.primary.clone(),
         ));
+        client.start_default_media_pool_reaper();
         client.initialize_session(&client.primary).await?;
         client.storage.save_session(client.stored())?;
         Ok(client)
@@ -812,13 +824,25 @@ impl Client {
         kind: PeerKind,
         id: i64,
     ) -> Option<types::InputPeer> {
-        let access_hash = match self.storage.peer(kind, id) {
-            Ok(access_hash) => access_hash?,
-            Err(error) => {
-                tracing::warn!(%error, "could not read peer access hash");
-                return None;
-            }
-        };
+        let key = (kind as u8, id);
+        let cached = self.access_hashes.get(&key).map(|value| *value);
+        let access_hash = match cached {
+            Some(access_hash) => Some(access_hash),
+            None => match self.storage.peer(kind, id) {
+                Ok(Some(access_hash)) => {
+                    if self.access_hashes.len() >= ACCESS_HASH_CACHE_CAP {
+                        self.access_hashes.clear();
+                    }
+                    self.access_hashes.insert(key, access_hash);
+                    Some(access_hash)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read peer access hash");
+                    return None;
+                }
+            },
+        }?;
         match kind {
             PeerKind::User => Some(types::InputPeer::InputPeerUser(
                 types::ctor::InputPeerUser {
@@ -1133,6 +1157,14 @@ impl Client {
             self.media_sessions.remove(&dc_id);
         }
         count
+    }
+
+    /// Start the automatic idle-media-pool reaper with library defaults.
+    /// Every connected client gets one: pooled lanes that go unused for ten
+    /// minutes are dropped instead of pinging Telegram forever. In-flight
+    /// transfers are unaffected — workers hold their own session references.
+    pub(crate) fn start_default_media_pool_reaper(self: &Arc<Self>) {
+        self.start_media_pool_reaper(Duration::from_secs(600), Duration::from_secs(60));
     }
 
     /// Starts a detached idle-media-pool reaper. The task exits automatically

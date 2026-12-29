@@ -95,6 +95,7 @@ impl PhoneLogin {
             is_bot: false,
         };
         let client = Arc::new(Client::with_primary(storage, bootstrap, params, session));
+        client.start_default_media_pool_reaper();
         client.initialize_session(&client.primary).await?;
         let sent: types::AuthSentCode = client
             .primary
