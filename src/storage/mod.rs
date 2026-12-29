@@ -310,7 +310,13 @@ fn merge_account_state(
     existing: Option<StoredUpdateState>,
     state: StoredUpdateState,
 ) -> Option<StoredUpdateState> {
-    if existing.is_some_and(|existing| existing.pts > state.pts) {
+    // Cursor positions order lexicographically by (pts, seq): a slower
+    // writer that started from an older position must not overwrite newer
+    // seq/date values left by a writer that finished ahead of it, even
+    // when both happen to agree on pts.
+    if existing
+        .is_some_and(|existing| (existing.pts, existing.seq) > (state.pts, state.seq))
+    {
         return None;
     }
     let merged = if let Some(existing) = existing {
@@ -1061,6 +1067,14 @@ mod tests {
         // Same merge as save_update_state: qts never drops.
         storage
             .save_checkpoint(Some(checkpoint_state(11, 4, 8, 6)), &[])
+            .unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
+
+        // A slower writer at equal pts but an older sequence position must
+        // not overwrite newer seq/date values (the cancelled-dispatcher
+        // race): positions order lexicographically by (pts, seq).
+        storage
+            .save_checkpoint(Some(checkpoint_state(11, 9, 9, 4)), &[])
             .unwrap();
         assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
 

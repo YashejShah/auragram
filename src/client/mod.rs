@@ -187,6 +187,9 @@ pub struct Client {
     rpc_flood_wait_seconds: AtomicU64,
     phone_lookup_until: Mutex<Option<tokio::time::Instant>>,
     usernames: usernames::UsernameCache,
+    // Username answers are correct only for minutes at a time — a name can
+    // change hands at any moment — so serving them from memory is opt-in.
+    username_cache_enabled: std::sync::atomic::AtomicBool,
     // Access hashes in front of storage: they are immutable for a given
     // account/peer pair, so a hit never goes stale. redb read transactions
     // are cheap but not free, and input_peer can open three per lookup.
@@ -331,6 +334,7 @@ impl Client {
             rpc_flood_wait_seconds: AtomicU64::new(10),
             phone_lookup_until: Mutex::new(None),
             usernames: usernames::UsernameCache::default(),
+            username_cache_enabled: std::sync::atomic::AtomicBool::new(false),
             access_hashes: dashmap::DashMap::new(),
             storage,
         }
@@ -769,6 +773,10 @@ impl Client {
         for user in users {
             // A partial user does not reliably carry its username.
             if let types::User::User(value) = user {
+                if let Some(access_hash) = value.access_hash {
+                    self.access_hashes
+                        .insert((PeerKind::User as u8, value.id), access_hash);
+                }
                 if !value.min {
                     self.usernames
                         .observe(PeerKind::User, value.id, value.username.as_deref(), now);
@@ -781,10 +789,28 @@ impl Client {
     /// peer's access hash is also known. Returns `None` when the name has to
     /// be resolved through Telegram.
     pub(crate) fn recent_username_peer(&self, username: &str) -> Option<types::InputPeer> {
+        if !self
+            .username_cache_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
         let (kind, id) = self
             .usernames
             .lookup(username, std::time::Instant::now())?;
         self.input_peer_of_kind(kind, id)
+    }
+
+    /// Opt in or out of answering username lookups from short-lived memory.
+    ///
+    /// Off by default: a username can change hands at any time, and a cache
+    /// hit skips the server entirely, so nothing would notice the change for
+    /// the lifetime of the entry. Enable this only when resolution volume
+    /// matters more than the small staleness window — for example in
+    /// bulk lookup tooling that re-resolves the same names repeatedly.
+    pub fn set_username_cache_enabled(&self, enabled: bool) {
+        self.username_cache_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Stop trusting a remembered username, for example after Telegram
@@ -811,6 +837,10 @@ impl Client {
         let now = std::time::Instant::now();
         for chat in chats {
             if let types::Chat::Channel(value) = chat {
+                if let Some(access_hash) = value.access_hash {
+                    self.access_hashes
+                        .insert((PeerKind::Channel as u8, value.id), access_hash);
+                }
                 if !value.min {
                     self.usernames.observe(
                         PeerKind::Channel,
@@ -1287,13 +1317,22 @@ impl Client {
 
     pub async fn close(&self) {
         self.primary.close().await;
-        for item in self.media_sessions.iter() {
-            item.value().close().await;
-        }
-        for item in self.media_pools.iter() {
-            for session in item.value() {
-                session.close().await;
-            }
+        // Snapshot the session Arcs before awaiting: iterating a DashMap
+        // holds a shard read guard, and holding it across .await can block
+        // a writer (the idle-pool reaper) on a worker thread this task is
+        // suspended on — a deadlock.
+        let sessions = self
+            .media_sessions
+            .iter()
+            .map(|item| item.value().clone())
+            .collect::<Vec<_>>();
+        let pooled = self
+            .media_pools
+            .iter()
+            .flat_map(|item| item.value().clone())
+            .collect::<Vec<_>>();
+        for session in sessions.into_iter().chain(pooled) {
+            session.close().await;
         }
     }
 }

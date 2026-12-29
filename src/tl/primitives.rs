@@ -217,7 +217,10 @@ impl<T: TlWrite> TlWrite for Vec<T> {
 /// the wire, so it is capped by the bytes that are actually left: a count
 /// larger than that cannot be satisfied and must not drive the allocation.
 fn vector_capacity(declared: usize, remaining_bytes: usize) -> usize {
-    declared.min(remaining_bytes)
+    // Both bounds apply: the remaining input bytes rule out impossible
+    // counts, and the historical absolute ceiling stops large-but-plausible
+    // counts on big responses from over-reserving up front.
+    declared.min(remaining_bytes).min(1_000_000)
 }
 
 impl<T: TlRead> TlRead for Vec<T> {
@@ -270,6 +273,7 @@ mod tests {
         assert_eq!(vector_capacity(3, 24), 3);
         assert_eq!(vector_capacity(i32::MAX as usize, 8), 8);
         assert_eq!(vector_capacity(5, 0), 0);
+        assert_eq!(vector_capacity(usize::MAX, usize::MAX), 1_000_000);
     }
 
     #[test]

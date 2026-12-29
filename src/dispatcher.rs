@@ -55,6 +55,10 @@ const QUIET_RECOVERY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// fraction of a second; a full recovery round costs a resubscribe plus
 /// difference requests, so a short grace is much cheaper.
 const SEQ_GAP_GRACE: Duration = Duration::from_millis(500);
+/// The grace buffer shares the intake budget with the live queue: it stays
+/// well below the 256-envelope intake limit, and a burst wider than this is
+/// treated as a real gap rather than buffered without bound.
+const SEQ_GAP_BUFFER_CAP: usize = 64;
 
 #[derive(Default)]
 struct GapRecoveryBudget {
@@ -1334,6 +1338,14 @@ impl Dispatcher {
                             // grace instead of paying a full recovery round.
                             if let Some((start, _)) = envelope_seq_window(&envelope) {
                                 if start > received.seq + 1 {
+                                    if gap_buffer.len() >= SEQ_GAP_BUFFER_CAP {
+                                        // Too much is missing to reorder
+                                        // cheaply; reconcile fully instead of
+                                        // buffering without a bound.
+                                        return Err(ClientError::UpdateGap(
+                                            "missing update sequence",
+                                        ));
+                                    }
                                     let pos = gap_buffer
                                         .iter()
                                         .position(|buffered| {

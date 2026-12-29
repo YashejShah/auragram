@@ -26,11 +26,11 @@ use std::time::Duration;
 
 /// Resolve a public username to an input peer.
 ///
-/// A name that was seen on a user or channel in the last few minutes is
-/// answered from memory instead of calling `contacts.resolveUsername`, which
-/// Telegram rate-limits heavily. Because usernames can change hands, that
-/// memory is short-lived and is replaced whenever the server shows a
-/// different owner.
+/// Resolution always asks Telegram, because a username can change hands at
+/// any moment and a stale answer would silently target the wrong peer. Names
+/// seen in the last few minutes can instead be answered from memory by
+/// opting in with `Client::set_username_cache_enabled` — useful for bulk
+/// lookup tooling, since `contacts.resolveUsername` is rate-limited heavily.
 pub async fn resolve_username(
     client: Arc<Client>,
     username: &str,
