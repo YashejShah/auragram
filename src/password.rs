@@ -226,8 +226,19 @@ mod tests {
             salt1: TlBytes(vec![7; 4]),
             salt2: TlBytes(vec![9; 4]),
             g: 5,
-            // 23 is a small prime, sufficient for modular arithmetic checks.
-            p: TlBytes(vec![23]),
+            // A fixed 256-bit prime (2^255 - 2^32 - 977, a well-known prime
+            // used in secp256k1's field). Small toy moduli make g^x mod p
+            // collapse into a handful of values, so assertions that two runs
+            // produce different verifiers fail by coincidence — with p=23
+            // roughly one run in eight. Anything realistically large keeps
+            // the arithmetic checks valid without that flakiness.
+            // secp256k1 field prime: FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+            p: TlBytes(vec![
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xfc, 0x2f,
+            ]),
         }
         .into()
     }
