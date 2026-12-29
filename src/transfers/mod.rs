@@ -36,6 +36,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
+pub(crate) mod upload_pacer;
+
 pub const UPLOAD_PART_SIZE: usize = 512 * 1024;
 const SMALL_UPLOAD_LIMIT: u64 = 10 * 1024 * 1024;
 pub const DOWNLOAD_CHUNK_SIZE: usize = 1024 * 1024;
@@ -448,7 +450,9 @@ async fn upload_prepared(
                     }
                     .object_vec()
                 };
-                if !invoke_bool_with_retries(&client, &session, Arc::from(query), timeout).await? {
+                if !invoke_bool_with_retries(&client, &session, Arc::from(query), len, timeout)
+                    .await?
+                {
                     return Err(TransferError::UploadRejected);
                 }
                 if let Some(acknowledged) = &acknowledged {
@@ -528,11 +532,16 @@ async fn invoke_bool_with_retries(
     client: &Arc<Client>,
     session: &crate::mtproto::ReliableSession,
     body: Arc<[u8]>,
+    payload_len: usize,
     timeout: Duration,
 ) -> Result<bool, TransferError> {
+    let pacer = client.bot_upload_pacer.as_ref();
     let mut flood_retries = 0u32;
     loop {
         client.wait_flood_backoff("upload.saveFilePart").await;
+        if let Some(pacer) = pacer {
+            pacer.acquire(payload_len).await;
+        }
         match session
             .invoke_serialized_arc_with_retry(body.clone(), true, timeout, RetryPolicy::RetrySafe)
             .await
@@ -543,12 +552,17 @@ async fn invoke_bool_with_retries(
             }
             Err(err) => {
                 if let Some(wait) = flood_wait_seconds(&err) {
+                    if let Some(pacer) = pacer {
+                        pacer.back_off(Duration::from_secs(wait.max(1))).await;
+                    }
                     flood_retries += 1;
                     if flood_retries > 16 {
                         return Err(err.into());
                     }
-                    client.note_flood_wait("upload.saveFilePart", wait.max(1));
-                    tokio::time::sleep(Duration::from_secs(wait.min(60).max(1))).await;
+                    if pacer.is_none() {
+                        client.note_flood_wait("upload.saveFilePart", wait.max(1));
+                        tokio::time::sleep(Duration::from_secs(wait.min(60).max(1))).await;
+                    }
                     continue;
                 }
                 return Err(err.into());

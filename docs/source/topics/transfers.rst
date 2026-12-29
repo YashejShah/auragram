@@ -43,6 +43,12 @@ streams.
 
 Use ``upload_file`` for a local path or ``upload_bytes`` for an in-memory buffer. Both return an ``UploadedFile`` without posting a message. You can then pass the handle to ``send_uploaded_document_to_with_caption`` or another ``send_uploaded_*`` helper. In-memory uploads share the source buffer across workers rather than making a full copy per worker.
 
+Bot uploads pace file-part requests at up to 20 MiB/s of payload per client,
+shared across concurrent uploads and connections. This avoids bursts that can
+trigger Telegram flood waits. If Telegram requests a wait, that client's
+upload workers pause before sending more parts. User-account uploads are not
+subject to this pacing.
+
 Use ``upload_file_with_progress`` or ``upload_bytes_with_progress`` to receive
 ``UploadProgress`` snapshots. They count bytes acknowledged by Telegram, not
 bytes read or queued for sending. Callbacks run serially and may skip

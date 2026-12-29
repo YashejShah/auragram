@@ -28,6 +28,7 @@ use crate::mtproto::{ProxyConfig, ReliableSession, RetryPolicy, TransportMode};
 use crate::tl::generated::{functions, types};
 use crate::tl::primitives::TlBytes;
 use crate::tl::TlRead;
+use crate::transfers::upload_pacer::UploadPacer;
 use dashmap::DashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::AtomicU64;
@@ -181,6 +182,7 @@ pub struct Client {
     pub(crate) update_dispatch_lock: Mutex<()>,
     configured_endpoints: StdMutex<Vec<ConfiguredEndpoint>>,
     flood_wait_until: DashMap<String, i64>,
+    pub(crate) bot_upload_pacer: Option<UploadPacer>,
     rpc_flood_wait_seconds: AtomicU64,
     phone_lookup_until: Mutex<Option<tokio::time::Instant>>,
     storage: Arc<Storage>,
@@ -303,6 +305,7 @@ impl Client {
         primary: Arc<ReliableSession>,
     ) -> Self {
         Self {
+            bot_upload_pacer: stored.is_bot.then(UploadPacer::default),
             stored,
             params,
             primary,
