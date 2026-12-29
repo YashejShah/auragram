@@ -40,6 +40,7 @@ pub fn aesni_available() -> bool {
     have_aesni()
 }
 
+#[derive(Clone, Copy)]
 pub struct Aes256Ni {
     enc_keys: [__m128i; 15],
     dec_keys: [__m128i; 15],

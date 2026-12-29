@@ -666,13 +666,14 @@ struct HandlerRegistry {
     groups: BTreeMap<i32, Vec<(usize, UpdateFilter, GroupedUpdateHandler)>>,
 }
 
-async fn run_handler_groups<T, F>(
-    groups: BTreeMap<i32, Vec<T>>,
+async fn run_handler_groups<G, T, F>(
+    groups: impl IntoIterator<Item = G>,
     mut matching_handler: impl FnMut(T) -> Option<F>,
 ) where
+    G: IntoIterator<Item = T>,
     F: Future<Output = HandlerPropagation>,
 {
-    for handlers in groups.into_values() {
+    for handlers in groups {
         for handler in handlers {
             let Some(future) = matching_handler(handler) else {
                 continue;
@@ -688,7 +689,10 @@ async fn run_handler_groups<T, F>(
 
 pub struct Dispatcher {
     client: Arc<Client>,
-    handlers: RwLock<HandlerRegistry>,
+    // Shared so dispatching an update takes a reference-counted snapshot
+    // instead of copying every filter and handler. Registration is rare and
+    // copies on write, leaving in-flight snapshots untouched.
+    handlers: RwLock<Arc<HandlerRegistry>>,
     listeners: Arc<Listeners<UpdateContext>>,
     next_handler_id: AtomicUsize,
 }
@@ -697,7 +701,7 @@ impl Dispatcher {
     pub fn new(client: Arc<Client>) -> Arc<Self> {
         Arc::new(Self {
             client,
-            handlers: RwLock::new(HandlerRegistry::default()),
+            handlers: RwLock::new(Arc::default()),
             listeners: Arc::default(),
             next_handler_id: AtomicUsize::new(1),
         })
@@ -712,9 +716,7 @@ impl Dispatcher {
     {
         let handler: UpdateHandler = Arc::new(move |context| Box::pin(handler(context)));
         let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);
-        self.handlers
-            .write()
-            .await
+        Arc::make_mut(&mut *self.handlers.write().await)
             .concurrent
             .push((id, filter, handler));
         id
@@ -730,9 +732,7 @@ impl Dispatcher {
     {
         let handler: GroupedUpdateHandler = Arc::new(move |context| Box::pin(handler(context)));
         let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);
-        self.handlers
-            .write()
-            .await
+        Arc::make_mut(&mut *self.handlers.write().await)
             .groups
             .entry(group)
             .or_default()
@@ -741,7 +741,8 @@ impl Dispatcher {
     }
 
     pub async fn remove_handler(&self, id: usize) -> bool {
-        let mut handlers = self.handlers.write().await;
+        let mut shared = self.handlers.write().await;
+        let handlers = Arc::make_mut(&mut *shared);
         let before = handlers.concurrent.len();
         handlers.concurrent.retain(|(handler_id, _, _)| *handler_id != id);
         if handlers.concurrent.len() != before {
@@ -833,18 +834,19 @@ impl Dispatcher {
             update,
         };
         self.listeners.deliver(&context.update, || context.clone());
-        let handlers = self.handlers.read().await.clone();
+        let handlers = Arc::clone(&*self.handlers.read().await);
         let mut futures = Vec::new();
-        for (_, filter, handler) in handlers.concurrent {
+        for (_, filter, handler) in &handlers.concurrent {
             if filter.matches(&context) {
                 let context = context.clone();
+                let handler = handler.clone();
                 let future: BoxedHandlerFuture = Box::pin(async move { handler(context).await });
                 futures.push(future);
             }
         }
         if !handlers.groups.is_empty() {
             futures.push(Box::pin(async move {
-                run_handler_groups(handlers.groups, |(_, filter, handler)| {
+                run_handler_groups(handlers.groups.values(), |(_, filter, handler)| {
                     filter.matches(&context).then(|| handler(context.clone()))
                 })
                 .await;
@@ -1887,7 +1889,7 @@ mod tests {
             ),
         ]);
         let mut seen = Vec::new();
-        run_handler_groups(groups, |(label, result)| {
+        run_handler_groups(groups.into_values(), |(label, result)| {
             result.map(|result| {
                 seen.push(label);
                 std::future::ready(result)
@@ -1901,13 +1903,62 @@ mod tests {
     async fn grouped_handler_factory_panic_is_error_and_no_checkpoint_is_written() {
         let groups = BTreeMap::from([(0, vec![()])]);
         let grouped: BoxedHandlerFuture = Box::pin(async move {
-            run_handler_groups(groups, |_| -> Option<std::future::Ready<HandlerPropagation>> {
-                panic!("controlled grouped handler construction panic");
-            })
+            run_handler_groups(
+                groups.into_values(),
+                |_| -> Option<std::future::Ready<HandlerPropagation>> {
+                    panic!("controlled grouped handler construction panic");
+                },
+            )
             .await;
         });
         let result = join_handler_futures(vec![grouped]).await;
         assert!(matches!(result, Err(ClientError::UpdateHandlerFailed)));
+    }
+
+    #[tokio::test]
+    async fn registry_snapshot_is_shared_until_a_handler_is_registered() {
+        let handler: GroupedUpdateHandler =
+            Arc::new(|_| Box::pin(std::future::ready(HandlerPropagation::Continue)));
+        let mut shared = Arc::new(HandlerRegistry::default());
+        Arc::make_mut(&mut shared)
+            .groups
+            .entry(0)
+            .or_default()
+            .push((1, UpdateFilter::All, handler.clone()));
+
+        // Taking a snapshot for a dispatch copies nothing.
+        let snapshot = Arc::clone(&shared);
+        assert!(Arc::ptr_eq(&snapshot, &shared));
+
+        // Registering while that dispatch is in flight leaves it untouched.
+        Arc::make_mut(&mut shared)
+            .groups
+            .entry(0)
+            .or_default()
+            .push((2, UpdateFilter::All, handler));
+        assert!(!Arc::ptr_eq(&snapshot, &shared));
+        assert_eq!(snapshot.groups[&0].len(), 1);
+        assert_eq!(shared.groups[&0].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn handler_groups_run_from_a_borrowed_registry() {
+        use HandlerPropagation::{Continue, NextGroup};
+        let groups = BTreeMap::from([
+            (1, vec![("second group", Some(Continue))]),
+            (0, vec![("first", Some(NextGroup)), ("skipped", Some(Continue))]),
+        ]);
+        let mut seen = Vec::new();
+        run_handler_groups(groups.values(), |(label, result)| {
+            result.map(|result| {
+                seen.push(*label);
+                std::future::ready(result)
+            })
+        })
+        .await;
+        assert_eq!(seen, ["first", "second group"]);
+        // The registry is still there for the next update.
+        assert_eq!(groups.len(), 2);
     }
 
     #[tokio::test]
