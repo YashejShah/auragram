@@ -201,6 +201,18 @@ pub struct Client {
 /// than per-entry; the hot set of any real application is far smaller.
 const ACCESS_HASH_CACHE_CAP: usize = 8192;
 
+/// Insert an access hash only while the entry is vacant and return whatever
+/// the entry holds afterwards. The shard lock makes the check-and-insert
+/// atomic, so a concurrent refresh can never be overwritten by an older
+/// value a slow lookup read from storage.
+fn fill_access_hash_if_vacant(
+    cache: &dashmap::DashMap<(u8, i64), i64>,
+    key: (u8, i64),
+    access_hash: i64,
+) -> i64 {
+    *cache.entry(key).or_insert(access_hash)
+}
+
 
 /// Expand Telegram's compact private/group message envelopes into the full
 /// message update shape consumed by dispatchers. Compact updates do not carry
@@ -883,8 +895,10 @@ impl Client {
                     if self.access_hashes.len() >= ACCESS_HASH_CACHE_CAP {
                         self.access_hashes.clear();
                     }
-                    self.access_hashes.insert(key, access_hash);
-                    Some(access_hash)
+                    // Fill only while the entry is still vacant: a refresh
+                    // that lands between this lookup's cache miss and its
+                    // storage read must win over the older value read here.
+                    Some(fill_access_hash_if_vacant(&self.access_hashes, key, access_hash))
                 }
                 Ok(None) => None,
                 Err(error) => {
@@ -1444,6 +1458,40 @@ mod tests {
         assert_eq!(storage.peer(PeerKind::Group, 42).unwrap(), Some(0));
         Client::persist_chats(&storage, &[peer_channel(43, 300, false)]).unwrap();
         assert_eq!(storage.peer(PeerKind::Channel, 43).unwrap(), Some(300));
+    }
+
+    #[test]
+    fn access_hash_fill_never_overwrites_a_concurrent_refresh() {
+        let cache = dashmap::DashMap::new();
+        let key = (PeerKind::User as u8, 42);
+        // Vacant entry: the lookup's value lands.
+        assert_eq!(fill_access_hash_if_vacant(&cache, key, 100), 100);
+        // Occupied entry: a late lookup holding an older storage value must
+        // not replace it, and observes the refreshed hash instead.
+        assert_eq!(fill_access_hash_if_vacant(&cache, key, 100), 100);
+        cache.insert(key, 200);
+        assert_eq!(fill_access_hash_if_vacant(&cache, key, 100), 200);
+        assert_eq!(*cache.get(&key).unwrap(), 200);
+    }
+
+    #[test]
+    fn access_hash_fill_under_concurrency_keeps_exactly_one_writer() {
+        let cache = std::sync::Arc::new(dashmap::DashMap::new());
+        let key = (PeerKind::Channel as u8, 7);
+        let mut threads = Vec::new();
+        for hash in 1..=64i64 {
+            let cache = cache.clone();
+            threads.push(std::thread::spawn(move || {
+                fill_access_hash_if_vacant(&cache, key, hash)
+            }));
+        }
+        let results = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        // Every thread observes the same single winner — the first insertion.
+        assert!(results.iter().all(|value| *value == results[0]));
+        assert_eq!(*cache.get(&key).unwrap(), results[0]);
     }
 
     fn round_trip(envelope: types::Updates) -> types::Updates {
