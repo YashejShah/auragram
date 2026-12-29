@@ -201,6 +201,7 @@ pub struct Client {
 /// than per-entry; the hot set of any real application is far smaller.
 const ACCESS_HASH_CACHE_CAP: usize = 8192;
 
+
 /// Expand Telegram's compact private/group message envelopes into the full
 /// message update shape consumed by dispatchers. Compact updates do not carry
 /// peer access hashes, so this normalization cannot populate peer caches.
@@ -761,6 +762,17 @@ impl Client {
         Ok(())
     }
 
+    /// Record a verified access hash in the in-memory cache. This is the
+    /// single insertion path so every write honours the capacity bound.
+    /// Callers apply the same filtering as storage: a `min` object can carry
+    /// a context-bound hash and must never overwrite a verified one.
+    fn note_access_hash(&self, kind: PeerKind, id: i64, access_hash: i64) {
+        if self.access_hashes.len() >= ACCESS_HASH_CACHE_CAP {
+            self.access_hashes.clear();
+        }
+        self.access_hashes.insert((kind as u8, id), access_hash);
+    }
+
     /// Cache access hashes learned from dialogs, updates and message responses.
     /// Persistence is best effort so an already successful Telegram operation is
     /// never reported as failed because of a local cache error.
@@ -773,11 +785,10 @@ impl Client {
         for user in users {
             // A partial user does not reliably carry its username.
             if let types::User::User(value) = user {
-                if let Some(access_hash) = value.access_hash {
-                    self.access_hashes
-                        .insert((PeerKind::User as u8, value.id), access_hash);
-                }
                 if !value.min {
+                    if let Some(access_hash) = value.access_hash {
+                        self.note_access_hash(PeerKind::User, value.id, access_hash);
+                    }
                     self.usernames
                         .observe(PeerKind::User, value.id, value.username.as_deref(), now);
                 }
@@ -836,19 +847,24 @@ impl Client {
         }
         let now = std::time::Instant::now();
         for chat in chats {
-            if let types::Chat::Channel(value) = chat {
-                if let Some(access_hash) = value.access_hash {
-                    self.access_hashes
-                        .insert((PeerKind::Channel as u8, value.id), access_hash);
+            match chat {
+                types::Chat::Channel(value) => {
+                    if !value.min {
+                        if let Some(access_hash) = value.access_hash {
+                            self.note_access_hash(PeerKind::Channel, value.id, access_hash);
+                        }
+                        self.usernames.observe(
+                            PeerKind::Channel,
+                            value.id,
+                            value.username.as_deref(),
+                            now,
+                        );
+                    }
                 }
-                if !value.min {
-                    self.usernames.observe(
-                        PeerKind::Channel,
-                        value.id,
-                        value.username.as_deref(),
-                        now,
-                    );
+                types::Chat::ChannelForbidden(value) => {
+                    self.note_access_hash(PeerKind::Channel, value.id, value.access_hash);
                 }
+                _ => {}
             }
         }
     }

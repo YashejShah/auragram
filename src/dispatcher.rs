@@ -544,6 +544,46 @@ async fn join_handler_futures(
     Ok(())
 }
 
+/// Replay contiguous envelopes out of the grace buffer into the work
+/// queue. The buffer shares the intake budget with the queue: draining
+/// pauses rather than pushing the queue past its bound, and the completion
+/// path re-drives it as work finishes.
+fn drain_gap_buffer(
+    dispatcher: &Arc<Dispatcher>,
+    gap_buffer: &mut Vec<types::Updates>,
+    pending: &mut PendingEnvelopes,
+    received: &mut StoredUpdateState,
+    received_channels: &mut HashMap<i64, i32>,
+) -> Result<(), ClientError> {
+    while let Some(head) = gap_buffer.first() {
+        if pending.len() >= 256 {
+            break;
+        }
+        let contiguous = envelope_seq_window(head)
+            .map(|(start, _)| start <= received.seq + 1)
+            .unwrap_or(true);
+        if !contiguous {
+            break;
+        }
+        let head = gap_buffer.remove(0);
+        let (updates, account_next) = plan_envelope(
+            head,
+            dispatcher.client.stored().user_id as i64,
+            *received,
+        )?;
+        let (updates, channels) = dispatcher.stage_live_channels(updates, received_channels)?;
+        let next = EnvelopeCheckpoint {
+            account: account_next,
+            channels,
+        };
+        if !updates.is_empty() || next.account != *received || !next.channels.is_empty() {
+            *received = next.account;
+            queue_pending(pending, dispatcher, updates, next);
+        }
+    }
+    Ok(())
+}
+
 fn queue_pending(
     pending: &mut PendingEnvelopes,
     dispatcher: &Arc<Dispatcher>,
@@ -1270,6 +1310,18 @@ impl Dispatcher {
                         std::future::pending::<()>().await;
                     }
                 } => {
+                    // If the sequence did close but queue backpressure is
+                    // still holding the replay, the deadline is not a gap:
+                    // re-arm it and let completions keep draining.
+                    let closed = gap_buffer
+                        .first()
+                        .and_then(|head| envelope_seq_window(head))
+                        .map(|(start, _)| start <= received.seq + 1)
+                        .unwrap_or(false);
+                    if closed {
+                        gap_deadline = Some(tokio::time::Instant::now() + SEQ_GAP_GRACE);
+                        continue;
+                    }
                     // The grace window closed without the missing sequence
                     // arriving; reconcile the way an immediate gap always did.
                     return Err(ClientError::UpdateGap("missing update sequence"));
@@ -1326,6 +1378,20 @@ impl Dispatcher {
                             received_channels.remove(&channel_id);
                         }
                     }
+                    // A finished envelope frees an intake slot; resume a
+                    // grace-buffer replay that paused on queue pressure.
+                    if !gap_buffer.is_empty() {
+                        drain_gap_buffer(
+                            self,
+                            &mut gap_buffer,
+                            &mut pending,
+                            &mut received,
+                            &mut received_channels,
+                        )?;
+                        if gap_buffer.is_empty() {
+                            gap_deadline = None;
+                        }
+                    }
                 }
                 body = receiver.recv(), if pending.len() < 256 => {
                     match body {
@@ -1374,30 +1440,13 @@ impl Dispatcher {
                                     })
                                     .unwrap_or(gap_buffer.len());
                                 gap_buffer.insert(pos, envelope);
-                                while let Some(head) = gap_buffer.first() {
-                                    let contiguous = envelope_seq_window(head)
-                                        .map(|(start, _)| start <= received.seq + 1)
-                                        .unwrap_or(true);
-                                    if !contiguous {
-                                        break;
-                                    }
-                                    let head = gap_buffer.remove(0);
-                                    let (updates, account_next) = plan_envelope(
-                                        head,
-                                        self.client.stored().user_id as i64,
-                                        received,
-                                    )?;
-                                    let (updates, channels) =
-                                        self.stage_live_channels(updates, &mut received_channels)?;
-                                    let next = EnvelopeCheckpoint {
-                                        account: account_next,
-                                        channels,
-                                    };
-                                    if !updates.is_empty() || next.account != received || !next.channels.is_empty() {
-                                        received = next.account;
-                                        queue_pending(&mut pending, self, updates, next);
-                                    }
-                                }
+                                drain_gap_buffer(
+                                    self,
+                                    &mut gap_buffer,
+                                    &mut pending,
+                                    &mut received,
+                                    &mut received_channels,
+                                )?;
                                 if gap_buffer.is_empty() {
                                     gap_deadline = None;
                                 }

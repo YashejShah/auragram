@@ -323,7 +323,9 @@ fn merge_account_state(
         StoredUpdateState {
             pts: state.pts,
             qts: existing.qts.max(state.qts),
-            date: state.date,
+            // date is a cursor like the others: at an equal (pts, seq)
+            // position a late write must not roll it back.
+            date: existing.date.max(state.date),
             seq: state.seq,
         }
     } else {
@@ -1078,10 +1080,21 @@ mod tests {
             .unwrap();
         assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
 
+        // At an equal (pts, seq) position a late write must not roll date
+        // back either, while a genuinely newer date still lands.
+        storage
+            .save_checkpoint(Some(checkpoint_state(11, 2, 1, 6)), &[])
+            .unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
+        storage
+            .save_checkpoint(Some(checkpoint_state(11, 1, 12, 6)), &[])
+            .unwrap();
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 12, 6)));
+
         // Channel-only and empty checkpoints leave the account cursor alone.
         storage.save_checkpoint(None, &[(9, 1)]).unwrap();
         storage.save_checkpoint(None, &[]).unwrap();
-        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 12, 6)));
         assert_eq!(storage.channel_update_pts(9).unwrap(), Some(1));
     }
 
@@ -1093,7 +1106,7 @@ mod tests {
             assert_checkpoint_rules(&storage);
         }
         let storage = Storage::open(dir.db_path()).unwrap();
-        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 8, 6)));
+        assert_eq!(storage.update_state().unwrap(), Some(checkpoint_state(11, 7, 12, 6)));
         assert_eq!(storage.channel_update_pts(7).unwrap(), Some(12));
         assert_eq!(storage.channel_update_pts(8).unwrap(), Some(6));
         assert_eq!(storage.channel_update_pts(9).unwrap(), Some(1));
