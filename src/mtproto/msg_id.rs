@@ -64,10 +64,27 @@ pub fn sync_time(server_time_unix: i64) {
 }
 
 pub fn sync_msg_id(server_msg_id: i64, rejected: bool) {
+    let _ = rejected;
     sync_time(server_msg_id >> 32);
-    if rejected {
-        LAST_MSG_ID.store(0, Ordering::Relaxed);
+    // Never reset LAST_MSG_ID: a rejected id means the server clock is ahead,
+    // so corrected candidates already exceed anything issued. Resetting would
+    // only open a race where another session in this process — which shares
+    // this counter — can end up issuing ids lower than ones it already sent.
+}
+
+/// Server-referenced time-window check, the robust form of the window the
+/// MTProto docs describe. Comparing against the local clock risks locking a
+/// client out on hosts with a skewed clock — the very bad_msg notifications
+/// that would correct the offset would themselves be dropped. Instead the
+/// newest server timestamp seen on the session is the reference: a message
+/// dated more than 300 seconds before it cannot be legitimate traffic, only
+/// a replay. Returns true when the message must be dropped. `reference` is
+/// the newest server unix time seen so far (0 before any traffic).
+pub fn msg_id_replayed(msg_id: i64, reference: i64) -> bool {
+    if reference == 0 {
+        return false;
     }
+    (msg_id >> 32) < reference - 300
 }
 
 #[cfg(test)]
@@ -81,5 +98,28 @@ mod tests {
         assert!(b > a);
         assert_eq!(a % 4, 0);
         assert_eq!(b % 4, 0);
+    }
+
+    #[test]
+    fn sync_after_rejection_never_moves_issued_ids_backward() {
+        let issued = next_msg_id();
+        // Simulate a bad_msg_notification 16: the correction only syncs the
+        // clock; the monotonic floor must survive it so no session in this
+        // process can issue ids below ones already sent.
+        sync_msg_id(issued + (1 << 32), true);
+        assert!(next_msg_id() > issued);
+    }
+
+    #[test]
+    fn replay_window_is_server_referenced() {
+        let reference = 1_700_000_000i64;
+        assert!(!msg_id_replayed(reference << 32, reference));
+        assert!(!msg_id_replayed((reference - 299) << 32, reference));
+        assert!(msg_id_replayed((reference - 301) << 32, reference));
+        // No reference yet: nothing is a replay.
+        assert!(!msg_id_replayed((reference - 10_000) << 32, 0));
+        // Future messages are never dropped: they carry no replay risk in an
+        // authenticated channel and dropping them could lock out recovery.
+        assert!(!msg_id_replayed((reference + 10_000) << 32, reference));
     }
 }

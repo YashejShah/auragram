@@ -20,7 +20,7 @@
 
 use super::auth::AuthKey;
 use super::crypto::random_bytes;
-use super::msg_id::{next_msg_id, sync_msg_id};
+use super::msg_id::{msg_id_replayed, next_msg_id, sync_msg_id};
 use super::mtproto2::{MtprotoError, frame_plaintext, seal_frame, unpack};
 use super::service::{
     FutureSalt, ServiceBody, ServiceParseError, parse_future_salts_object, parse_rpc_error,
@@ -136,6 +136,7 @@ struct SessionInner {
     salt_valid_until: AtomicI64,
     future_salts_requested_at: AtomicI64,
     received_msg_ids: StdMutex<BTreeSet<i64>>,
+    newest_server_time: AtomicI64,
 }
 
 struct OutgoingRequest<'a> {
@@ -249,6 +250,7 @@ impl Session {
             salt_valid_until: AtomicI64::new(0),
             future_salts_requested_at: AtomicI64::new(0),
             received_msg_ids: StdMutex::new(BTreeSet::new()),
+            newest_server_time: AtomicI64::new(0),
         });
         let session = Self {
             inner: inner.clone(),
@@ -608,6 +610,14 @@ async fn dispatch_plain(inner: &Arc<SessionInner>, plain: super::mtproto2::Plain
     };
     let mut acks = Vec::new();
     for message in messages {
+        let reference = inner.newest_server_time.load(Ordering::Relaxed);
+        if msg_id_replayed(message.msg_id, reference) {
+            tracing::warn!(msg_id = message.msg_id, "dropping replayed message outside the time window");
+            continue;
+        }
+        inner
+            .newest_server_time
+            .fetch_max(message.msg_id >> 32, Ordering::Relaxed);
         if is_replay(inner, message.msg_id) {
             continue;
         }
@@ -989,6 +999,7 @@ mod tests {
             salt_valid_until: AtomicI64::new(0),
             future_salts_requested_at: AtomicI64::new(0),
             received_msg_ids: StdMutex::new(BTreeSet::new()),
+            newest_server_time: AtomicI64::new(0),
         });
         LoopbackFixture {
             inner,
