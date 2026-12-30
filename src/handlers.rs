@@ -49,7 +49,10 @@ pub(crate) type GroupedUpdateHandler =
 #[derive(Clone)]
 pub struct UpdateContext {
     pub client: Arc<Client>,
-    pub update: types::Update,
+    /// The update, shared by every handler and listener that receives it.
+    /// Cloning a context copies this pointer, not the update. It dereferences
+    /// to [`types::Update`]; write `&*ctx.update` to match on the variants.
+    pub update: Arc<types::Update>,
 }
 
 pub(crate) fn update_message(update: &types::Update) -> Option<&types::ctor::Message> {

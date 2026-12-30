@@ -896,9 +896,11 @@ impl Dispatcher {
     }
 
     async fn dispatch_checked(&self, update: types::Update) -> Result<(), ClientError> {
+        // One allocation for the update; every listener and handler below gets
+        // a pointer to it instead of its own deep copy of the message.
         let context = UpdateContext {
             client: self.client.clone(),
-            update,
+            update: Arc::new(update),
         };
         self.listeners.deliver(&context.update, || context.clone());
         let handlers = Arc::clone(&*self.handlers.read().await);

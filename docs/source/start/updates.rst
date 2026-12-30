@@ -34,6 +34,12 @@ Create a ``Dispatcher`` from your ``Arc<Client>``, register a handler with ``on`
    }).await;
    dispatcher.run().await?;
 
+``ctx.update`` is an ``Arc<types::Update>`` shared by every handler and
+listener that receives the update, so handing a context to many handlers does
+not copy the message. Read it through the ``Arc`` as usual; to match on the
+variants write ``match &*ctx.update { ... }``, and call ``(*ctx.update).clone()``
+if you need an owned update.
+
 Use ``on_in_group`` for PyroBlack-style ordered handling of each update.
 Lower group numbers run first; handlers in a group are considered in
 registration order. A matching handler returns ``HandlerPropagation::NextGroup``
